@@ -134,7 +134,7 @@ GENERIC_STEP_MARKER_SUBPATHS: list[list[Point]] = _generic_step_marker()
 
 
 def parse_step_spec(spec: str) -> tuple[str, str, list[list[Point]]]:
-    """ "text|sub-line|sketch" -> (text, sub-line, sketch fitted to SKETCH_BOX; the generic marker if none is usable). Never raises."""
+    """ "text|sub-line|sketch" -> (text, sub-line, sketch in SKETCH_BOX or the generic marker). Never raises."""
     parts = (spec.split("|") + ["", ""])[:3]
     text, sub, sketch_spec = (" ".join(part.split()) for part in parts)
     if sketch_spec.startswith(STEP_SKETCH_PREFIX):

@@ -16,6 +16,8 @@ from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen,
 from PySide6.QtWidgets import QWidget
 
 from clicky.animation import ease_in_out
+from clicky.card_strokes import partial_polyline
+from clicky.card_strokes import ring_points as ellipse_points
 from clicky.overlay import exclude_window_from_capture
 
 logger = logging.getLogger(__name__)
@@ -47,43 +49,6 @@ def underline_points(left: float, right: float, text_bottom: float, seed: int, s
         # The stroke rises a touch at the end, as a real hand does.
         points.append((x, baseline + 1.5 + wobble + progress * 1.2))
     return points
-
-
-def ellipse_points(box: tuple[float, float, float, float], seed: int, segments: int = 56) -> list[Point]:
-    """A loose ellipse around the box that goes a bit past where it started, like a circled answer."""
-    left, top, right, bottom = box
-    center_x, center_y = (left + right) / 2, (top + bottom) / 2
-    radius_x = (right - left) / 2 * 1.18 + 8
-    radius_y = (bottom - top) / 2 * 1.3 + 8
-    start_angle = -math.pi * 0.75 + (seed % 7) * 0.05
-    sweep = 2 * math.pi * 1.08
-    points: list[Point] = []
-    for index in range(segments + 1):
-        progress = index / segments
-        angle = start_angle + sweep * progress
-        drift = 1.0 + 0.06 * progress + 0.025 * math.sin(progress * 9 + seed)
-        points.append((center_x + radius_x * drift * math.cos(angle), center_y + radius_y * drift * math.sin(angle)))
-    return points
-
-
-def partial_polyline(points: list[Point], progress: float) -> list[Point]:
-    """The part of the stroke drawn so far, by length, with the last point interpolated."""
-    if progress <= 0 or len(points) < 2:
-        return points[:1]
-    if progress >= 1:
-        return list(points)
-    lengths = [math.dist(points[index], points[index + 1]) for index in range(len(points) - 1)]
-    target = sum(lengths) * progress
-    drawn: list[Point] = [points[0]]
-    for index, segment_length in enumerate(lengths):
-        if target <= segment_length:
-            ratio = 0.0 if segment_length == 0 else target / segment_length
-            (x1, y1), (x2, y2) = points[index], points[index + 1]
-            drawn.append((x1 + (x2 - x1) * ratio, y1 + (y2 - y1) * ratio))
-            return drawn
-        target -= segment_length
-        drawn.append(points[index + 1])
-    return drawn
 
 
 @dataclass

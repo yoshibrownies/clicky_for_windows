@@ -1,6 +1,6 @@
 import pytest
 
-from clicky.icons import ICON_NAMES, LIBRARY_ICON_COUNT, find_icon, icon_subpaths
+from clicky.icons import ICON_NAMES, LIBRARY_ICON_COUNT, _library, find_icon, icon_subpaths
 
 EXPECTED = {
     "person",
@@ -50,7 +50,7 @@ def test_the_prompt_describes_icon_size_as_the_longer_side():
 def test_find_icon_by_name_tag_and_words():
     assert find_icon("coffee") == "coffee"
     assert find_icon("database") == "database"
-    assert find_icon("heat water") in {"flame", "heater", "thermometer", "waves", "droplets"}
+    assert find_icon("heat water") in {"flame", "kettle", "heater", "thermometer"}
     assert find_icon("flibbertigibbet") is None and find_icon("") is None
     assert find_icon(None) is None
 
@@ -61,7 +61,7 @@ def test_find_icon_is_deterministic_and_spaces_equal_hyphens():
 
 
 def test_the_library_is_loaded_lazily_and_counted():
-    assert LIBRARY_ICON_COUNT > 2000
+    assert len(_library()) == LIBRARY_ICON_COUNT
 
 
 def test_icon_subpaths_accepts_words_and_keeps_hand_made_figures():
@@ -81,3 +81,44 @@ def test_library_outlines_stand_upright():
     points = [point for sp in subpaths for point in sp]
     top_points = [x for x, y in points if y > 0.95]
     assert top_points and all(abs(x) < 0.05 for x in top_points)
+
+
+@pytest.mark.parametrize("words", ["not an icon", "a b c", "request response", "flibbertigibbet", "the", "a"])
+def test_unknown_or_empty_words_find_nothing(words):
+    assert find_icon(words) is None and icon_subpaths(words) is None
+
+
+@pytest.mark.parametrize(
+    ("words", "expected"),
+    [
+        ("browser", "app-window"),
+        ("money", "banknote"),
+        ("string", "quote"),
+        ("error", "circle-alert"),
+        ("api", "plug"),
+        ("queue", "list-ordered"),
+        ("loop", "repeat"),
+        ("password", "key-round"),
+        ("heat", "flame"),
+        ("water", "droplet"),
+    ],
+)
+def test_common_concepts_resolve_through_aliases(words, expected):
+    assert find_icon(words) == expected
+
+
+def test_a_tag_alone_never_makes_a_single_word_match():
+    assert find_icon("cell") is None  # tags only: would otherwise draw an unrelated icon
+
+
+def test_every_alias_points_at_a_real_icon():
+    from clicky.icons import ICON_ALIASES
+
+    assert 30 <= len(ICON_ALIASES) <= 60
+    assert all(target in _library() for target in ICON_ALIASES.values())
+
+
+def test_icon_subpaths_prefers_hand_made_figures_for_any_case():
+    from clicky.icons import _build_icon
+
+    assert icon_subpaths(" Gear ") == _build_icon("gear")

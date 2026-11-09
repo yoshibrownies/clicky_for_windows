@@ -110,26 +110,85 @@ def _word_forms(word: str) -> frozenset[str]:
     return frozenset({word, word[:-1]} if len(word) > 3 and word.endswith("s") else {word})
 
 
+STOP_WORDS = frozenset(
+    ["a", "an", "the", "of", "not", "is", "to", "and", "for", "in", "on", "with", "it", "this", "that"]
+)
+
+# Common concepts whose Lucide picture is not named after them. Checked before scoring; every target must exist
+# in the library (tested). Kept short and topic-free.
+ICON_ALIASES: dict[str, str] = {
+    "browser": "app-window",
+    "window": "app-window",
+    "internet": "globe",
+    "web": "globe",
+    "website": "globe",
+    "money": "banknote",
+    "cash": "banknote",
+    "string": "quote",
+    "text": "type",
+    "error": "circle-alert",
+    "warning": "triangle-alert",
+    "api": "plug",
+    "queue": "list-ordered",
+    "number": "hash",
+    "function": "square-function",
+    "variable": "variable",
+    "loop": "repeat",
+    "iteration": "repeat",
+    "user": "user",
+    "file": "file",
+    "folder": "folder",
+    "email": "mail",
+    "phone": "smartphone",
+    "cloud": "cloud",
+    "password": "key-round",
+    "security": "shield",
+    "time": "clock",
+    "heat": "flame",
+    "fire": "flame",
+    "water": "droplet",
+    "chart": "chart-bar",
+    "graph": "chart-bar",
+    "code": "code",
+    "idea": "lightbulb",
+    "search": "search",
+    "settings": "settings",
+    "network": "network",
+    "memory": "memory-stick",
+    "cpu": "cpu",
+    "storage": "database",
+    "gear": "cog",
+}
+
+
+@cache
 def find_icon(words) -> str | None:
-    """The library icon that best matches 1-3 words, or None. Deterministic: an exact name beats a name holding all
-    the words, which beats name-or-tags holding all of them, which beats any word matching
-    (rarer words count more); ties go to the shorter name."""
+    """The library icon that best matches 1-3 words, or None (an unknown word draws nothing rather than a wrong
+    picture). Stop words and single letters are ignored; an alias for the whole phrase wins; then an exact name beats a
+    name holding all the words, which beats name-or-tags holding all of them (several words only, and one must be in
+    the name), which beats a partial match (most of the words, one of them a whole part of the name; never a tag alone).
+    Between those, with several words, the first word with an alias decides. Rarer words count more; ties go
+    to the shorter name."""
     if not isinstance(words, str):
         return None
-    tokens = _WORDS_PATTERN.findall(words.lower())[:MAX_ICON_WORDS]
+    tokens = [t for t in _WORDS_PATTERN.findall(words.lower()) if len(t) > 1 and t not in STOP_WORDS][:MAX_ICON_WORDS]
     if not tokens:
         return None
+    library = _library()
+    alias = ICON_ALIASES.get(" ".join(tokens))
+    if alias in library:
+        return alias
     wanted = [_word_forms(token) for token in tokens]
     exact_name = "-".join(tokens)
+    several = len(tokens) > 1
     matches = []  # (name, per-word in-name flags, per-word in-name-or-tags flags)
-    for name, entry in _library().items():
+    for name, entry in library.items():
         name_tokens = set(name.split("-"))
         tag_tokens = {tag.lower() for tag in entry.get("tags", ())}
         in_name = [bool(forms & name_tokens) for forms in wanted]
         in_either = [in_name[i] or bool(forms & tag_tokens) for i, forms in enumerate(wanted)]
         if any(in_either):
             matches.append((name, in_name, in_either))
-    # A word few icons carry says more about what is meant than a common one ("heat" over "water").
     rarity = [1 / max(1, sum(1 for _, _, either in matches if either[i])) for i in range(len(wanted))]
     best: tuple | None = None
     for name, in_name, in_either in matches:
@@ -137,14 +196,21 @@ def find_icon(words) -> str | None:
             tier = 4
         elif all(in_name):
             tier = 3
-        elif all(in_either):
+        elif several and all(in_either) and any(in_name):
             tier = 2
-        else:
+        elif any(in_name) and sum(in_either) * 2 > len(tokens):  # most words, one in the name; never a tag alone
             tier = 1
+        else:
+            continue
         weight = sum(rarity[i] for i, hit in enumerate(in_either) if hit)
         score = (tier, weight, sum(in_name), -len(name), [-ord(c) for c in name])
         if best is None or score > best[0]:
             best = (score, name)
+    if best and best[0][0] >= 2:
+        return best[1]
+    for token in tokens if several else ():
+        if ICON_ALIASES.get(token) in library:
+            return ICON_ALIASES[token]
     return best[1] if best else None
 
 
@@ -153,6 +219,7 @@ def icon_subpaths(name) -> Subpaths | None:
     Accepts the hand-made figure names first, then any 1-3 words that find a library icon."""
     if not isinstance(name, str):
         return None
+    name = name.strip().lower()
     if name in _ICON_PIECES:
         return _build_icon(name)
     library_name = find_icon(name)

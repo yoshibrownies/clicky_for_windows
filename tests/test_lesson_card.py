@@ -4,7 +4,8 @@ import time
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from clicky.lesson_card import DEFAULT_TITLE, LessonCard
+from clicky.icons import ICON_NAMES
+from clicky.lesson_card import DEFAULT_TITLE, SHADOW, LessonCard
 from clicky.scene import parse_scene
 
 
@@ -397,5 +398,64 @@ def test_an_animation_goes_back_to_its_still_picture_once_the_ring_has_faded(qt_
         calls = _counting_frames(block.scene)
         _paint_block(card, block, time.monotonic())
         assert block.still is not None and calls == []
+    finally:
+        card.close()
+
+
+def test_wide_card_is_wider_and_wraps_later(qt_app):
+    normal, wide = make_card(max_height=600), make_card(max_height=600, wide=True)
+    try:
+        assert wide.card_width == 680 and normal.card_width == 420
+        text = "a fairly long note that will wrap on a narrow card but not on a wide one"
+        normal.add_note(text)
+        wide.add_note(text)
+        assert len(wide._blocks[0].lines) < len(normal._blocks[0].lines)
+        assert wide.width() == 680 + 2 * SHADOW
+    finally:
+        normal.close()
+        wide.close()
+
+
+def test_steps_number_themselves_per_card(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("Mix dough|Knead until smooth|rectangle")
+        card.add_step("Chill overnight||")
+        assert [(b.kind, b.step_number) for b in card._blocks] == [("step", 1), ("step", 2)]
+        assert card.items() == [("step", "Mix dough"), ("step", "Chill overnight")]
+    finally:
+        card.close()
+
+
+def test_step_with_sub_line_is_taller_and_bad_sketch_is_dropped(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("A|has a sub line|")
+        card.add_step("B||not_an_icon")
+        card.add_step("C||path:M 0 0 L")
+        assert card._blocks[0].height > card._blocks[1].height
+        assert card._blocks[1].sketch is None and card._blocks[2].sketch is None
+    finally:
+        card.close()
+
+
+def test_step_sketch_from_icon_and_path(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step(f"A||{ICON_NAMES[0]}")
+        card.add_step("B||path:M 0 0 L 2 0 L 2 1 Z")
+        assert card._blocks[0].sketch and card._blocks[1].sketch
+    finally:
+        card.close()
+
+
+def test_step_paints_and_pen_moves_along_text(qt_app):
+    card = make_card(max_height=600, characters_per_second=45)
+    try:
+        card.add_step("Mix dough|Knead|rectangle")
+        card.grab()  # paints without error
+        start = card._pen_position(card._blocks[0].starts_at + 0.05)
+        later = card._pen_position(card._blocks[0].starts_at + 0.2)
+        assert later.x() > start.x()
     finally:
         card.close()

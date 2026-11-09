@@ -31,11 +31,15 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from clicky.animation import ease_in_out
+from clicky.annotations import CIRCLE_COLOR
+from clicky.card_strokes import Point, fit_subpaths
 from clicky.diagram import LABEL_LINE_HEIGHT, Diagram, DiagramLayout, layout_diagram, parse_diagram
 from clicky.followup_chips import chips_reserve
 from clicky.fonts import mono_font, ui_font
 from clicky.handwriting import typed_characters, wrap_text
+from clicky.icons import icon_subpaths
 from clicky.overlay import exclude_window_from_capture
+from clicky.paths import parse_path_data, partial_subpaths
 from clicky.scene import Scene
 from clicky.scene_painter import HIGHLIGHT_SECONDS, ScenePainter
 
@@ -44,6 +48,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_TITLE = "clicky's notes"
 DOCK_TOP_MARGIN = 56
 CARD_WIDTH = 420
+WIDE_CARD_WIDTH = 680
+STEP_NUMBER_DIAMETER = 20
+STEP_NUMBER_GAP = 10
+SKETCH_BOX = (64, 32)
+SKETCH_GAP = 12
+SKETCH_DRAW_SECONDS = 0.4
 SHADOW = 12
 TITLE_BAR_HEIGHT = 40
 PADDING_X = 26
@@ -86,7 +96,28 @@ TEXT_STYLES = {
     "heading": (24, QFont.Weight.DemiBold, 34, 0.8),
     "note": (16, QFont.Weight.Normal, 26, 1.0),
     "formula": (19, QFont.Weight.Medium, 32, 0.7),
+    "step": (16, QFont.Weight.Normal, 26, 1.0),
+    "subline": (13, QFont.Weight.Normal, 20, 1.0),
 }
+STEP_SKETCH_PREFIX = "path:"
+
+
+def parse_step_spec(spec: str) -> tuple[str, str, list[list[Point]] | None]:
+    """ "text|sub-line|sketch" -> (text, sub-line, sketch fitted to SKETCH_BOX at the origin or None). Never raises."""
+    parts = (spec.split("|") + ["", ""])[:3]
+    text, sub, sketch_spec = (" ".join(part.split()) for part in parts)
+    if sketch_spec.startswith(STEP_SKETCH_PREFIX):
+        raw = parse_path_data(sketch_spec[len(STEP_SKETCH_PREFIX) :])
+    else:
+        raw = icon_subpaths(sketch_spec.lower()) if sketch_spec else None
+    sketch = fit_subpaths(raw, (0.0, 0.0, *map(float, SKETCH_BOX))) if raw else None
+    return text, sub, sketch or None
+
+
+def step_text_width(card_width: int, has_sketch: bool) -> int:
+    """Room for a step's text: the card less padding, the number column and (if any) the sketch box."""
+    sketch_room = SKETCH_BOX[0] + SKETCH_GAP if has_sketch else 0
+    return card_width - 2 * PADDING_X - STEP_NUMBER_DIAMETER - STEP_NUMBER_GAP - sketch_room
 
 
 @dataclass
@@ -102,6 +133,11 @@ class _Block:
     still: QPixmap | None = None  # a finished animation, drawn once and reused instead of repainting
     still_key: tuple[float, float, float] | None = None  # (width, height, pixel ratio) the still was drawn for
     scene: Scene | None = None
+    step_number: int = 0
+    sub_text: str = ""
+    sub_lines: list[str] | None = None
+    sketch: list[list[Point]] | None = None  # fitted to SKETCH_BOX at its origin
+    typing_seconds: float = 0.0  # a step types its text and sub-line first, then draws its sketch
 
     def progress(self, now: float) -> float:
         if self.reveal_seconds <= 0:
@@ -129,6 +165,7 @@ class LessonCard(QWidget):
         fade_seconds: float = DEFAULT_FADE_SECONDS,
         characters_per_second: float = DEFAULT_CHARACTERS_PER_SECOND,
         max_height: int | None = None,
+        wide: bool = False,
     ) -> None:
         super().__init__(None)
         self.setWindowFlags(
@@ -171,7 +208,8 @@ class LessonCard(QWidget):
         self._scene_painter = ScenePainter()
         # (label, start time, animation block): a ring around a named object in that animation, following it.
         self._highlight: tuple[str, float, _Block] | None = None
-        self.resize(CARD_WIDTH + 2 * SHADOW, self._content_height())
+        self._wide = wide
+        self.resize(self.card_width + 2 * SHADOW, self._content_height())
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._timer.setInterval(FRAME_INTERVAL_MS)
@@ -186,6 +224,17 @@ class LessonCard(QWidget):
     @property
     def title(self) -> str:
         return self._title
+
+    @property
+    def card_width(self) -> int:
+        return WIDE_CARD_WIDTH if self._wide else CARD_WIDTH
+
+    def set_wide(self, wide: bool) -> None:
+        """Wide (680) or normal (420) card; only before the first block, ignored afterwards."""
+        if self._blocks or wide == self._wide:
+            return
+        self._wide = wide
+        self.resize(self.card_width + 2 * SHADOW, self._content_height())
 
     @property
     def is_animating(self) -> bool:
@@ -226,6 +275,33 @@ class LessonCard(QWidget):
 
     def add_formula(self, text: str) -> None:
         self._add_text_block("formula", text)
+
+    def add_step(self, spec: str) -> None:
+        text, sub, sketch = parse_step_spec(spec)
+        if not self._accepting or not text:
+            return
+        number = 1 + sum(1 for block in self._blocks if block.kind == "step")
+        width = step_text_width(self.card_width, sketch is not None)
+        lines = wrap_text(text, self._metrics["step"].horizontalAdvance, width) or [text]
+        sub_lines = (wrap_text(sub, self._metrics["subline"].horizontalAdvance, width) or [sub]) if sub else []
+        typing = (len(text) + len(sub)) / (self._characters_per_second * TEXT_STYLES["step"][3])
+        text_height = len(lines) * TEXT_STYLES["step"][2] + len(sub_lines) * TEXT_STYLES["subline"][2]
+        height = max(text_height, SKETCH_BOX[1] if sketch else 0) + 4
+        reveal = typing + (SKETCH_DRAW_SECONDS if sketch else 0.0)
+        block = _Block("step", text, self._next_start(), reveal, height, lines)
+        block.step_number, block.sub_text, block.sub_lines = number, sub, sub_lines
+        block.sketch, block.typing_seconds = sketch, typing
+        self._append(block)
+
+    def items(self) -> list[tuple[str, str]]:
+        """(kind, text) of every step, note and animation object label, in card order, for matching links and rings."""
+        found: list[tuple[str, str]] = []
+        for block in self._blocks:
+            if block.kind in ("step", "note"):
+                found.append((block.kind, block.text))
+            elif block.scene is not None:
+                found.extend(("label", obj.label) for obj in block.scene.objects if obj.label)
+        return found
 
     def set_diagram(self, spec: str) -> None:
         if not self._accepting:
@@ -401,7 +477,7 @@ class LessonCard(QWidget):
             return
         _, _, line_height, speed = TEXT_STYLES[kind]
         indent = NOTE_INDENT if kind == "note" else 0
-        width = CARD_WIDTH - 2 * PADDING_X - indent
+        width = self.card_width - 2 * PADDING_X - indent
         lines = wrap_text(text, self._metrics[kind].horizontalAdvance, width) or [text]
         reveal = len(text) / (self._characters_per_second * speed)
         self._append(_Block(kind, text, self._next_start(), reveal, len(lines) * line_height + 4, lines))
@@ -504,7 +580,7 @@ class LessonCard(QWidget):
         self._timer.stop()
         if self.isVisible():
             self.hide()
-        self.resize(CARD_WIDTH + 2 * SHADOW, self._content_height())
+        self.resize(self.card_width + 2 * SHADOW, self._content_height())
         if had_content:
             self.faded.emit()
 
@@ -554,11 +630,13 @@ class LessonCard(QWidget):
         return tops
 
     def _text_left(self, block: _Block) -> float:
-        return self._paper_rect().left() + PADDING_X + (NOTE_INDENT if block.kind == "note" else 0)
+        indent = {"note": NOTE_INDENT, "step": STEP_NUMBER_DIAMETER + STEP_NUMBER_GAP}.get(block.kind, 0)
+        return self._paper_rect().left() + PADDING_X + indent
 
     def _typed_count(self, block: _Block, now: float) -> int:
         speed = TEXT_STYLES[block.kind][3]
-        return typed_characters(now - block.starts_at, self._characters_per_second * speed, len(block.text))
+        total = len(block.text) + len(block.sub_text)
+        return typed_characters(now - block.starts_at, self._characters_per_second * speed, total)
 
     def _pen_position(self, now: float) -> QPointF | None:
         """Where the pen is: the newest text or diagram still being written, otherwise a playing animation."""
@@ -572,6 +650,8 @@ class LessonCard(QWidget):
         for block, top in reversed(started):
             if block.progress(now) >= 1.0:
                 continue
+            if block.kind == "step":
+                return self._step_pen(block, top, now)
             if block.kind in TEXT_STYLES:
                 return self._text_pen(block, top, now)
             if block.kind == "diagram" and block.diagram is not None:
@@ -587,16 +667,35 @@ class LessonCard(QWidget):
         return None
 
     def _text_pen(self, block: _Block, top: float, now: float) -> QPointF:
-        line_height = TEXT_STYLES[block.kind][2]
-        remaining = self._typed_count(block, now)
-        metrics = self._metrics[block.kind]
-        for index, line in enumerate(block.lines):
-            visible = line[: max(0, remaining)]
-            if remaining <= len(line) or index == len(block.lines) - 1:
-                x = self._text_left(block) + metrics.horizontalAdvance(visible)
+        return self._line_pen(block.lines, self._typed_count(block, now), block.kind, self._text_left(block), top)
+
+    def _line_pen(self, lines: list[str], remaining: int, kind: str, left: float, top: float) -> QPointF:
+        line_height, metrics = TEXT_STYLES[kind][2], self._metrics[kind]
+        for index, line in enumerate(lines):
+            if remaining <= len(line) or index == len(lines) - 1:
+                x = left + metrics.horizontalAdvance(line[: max(0, remaining)])
                 return QPointF(x + 4, top + (index + 1) * line_height - 8)
             remaining -= len(line) + 1
-        return QPointF(self._text_left(block), top)
+        return QPointF(left, top)
+
+    def _step_pen(self, block: _Block, top: float, now: float) -> QPointF:
+        """Along the step text and sub-line while typing, then the tip of the sketch stroke."""
+        elapsed = now - block.starts_at
+        if block.sketch and elapsed >= block.typing_seconds:
+            drawn = partial_subpaths(block.sketch, (elapsed - block.typing_seconds) / SKETCH_DRAW_SECONDS)
+            if drawn:
+                x, y = drawn[-1][-1]
+                origin = self._sketch_origin(block, top)
+                return QPointF(origin.x() + x, origin.y() + y)
+        typed, left = self._typed_count(block, now), self._text_left(block)
+        if typed <= len(block.text) or not block.sub_lines:
+            return self._line_pen(block.lines, typed, "step", left, top)
+        below = top + len(block.lines) * TEXT_STYLES["step"][2]
+        return self._line_pen(block.sub_lines, typed - len(block.text), "subline", left, below)
+
+    def _sketch_origin(self, block: _Block, top: float) -> QPointF:
+        paper = self._paper_rect()
+        return QPointF(paper.right() - PADDING_X - SKETCH_BOX[0], top + (block.height - SKETCH_BOX[1]) / 2)
 
     def _diagram_area(self, top: float, block_height: float = DIAGRAM_BLOCK_HEIGHT) -> QRectF:
         paper = self._paper_rect()
@@ -712,7 +811,9 @@ class LessonCard(QWidget):
             if now < block.starts_at or top > paper.bottom() or top + block.height < paper.top():
                 continue
             try:
-                if block.kind in TEXT_STYLES:
+                if block.kind == "step":
+                    self._paint_step(painter, block, top, now)
+                elif block.kind in TEXT_STYLES:
                     self._paint_text(painter, block, top, now)
                 elif block.kind == "diagram":
                     self._paint_diagram(painter, block, top, now)
@@ -754,6 +855,43 @@ class LessonCard(QWidget):
             remaining -= len(line) + 1
             if visible:
                 painter.drawText(QPointF(left, top + (index + 1) * line_height - 8), visible)
+
+    def _paint_step(self, painter: QPainter, block: _Block, top: float, now: float) -> None:
+        left = self._text_left(block)
+        diameter = STEP_NUMBER_DIAMETER
+        circle = QRectF(left - STEP_NUMBER_GAP - diameter, top + 3, diameter, diameter)
+        painter.setPen(QPen(CIRCLE_COLOR, 1.8))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(circle)
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold))
+        painter.drawText(circle, Qt.AlignmentFlag.AlignCenter, str(block.step_number))
+        typed = self._typed_count(block, now)
+        below = top
+        for kind, lines, color, remaining in (
+            ("step", block.lines, INK_COLOR, typed),
+            ("subline", block.sub_lines or [], SOFT_INK_COLOR, typed - len(block.text)),
+        ):
+            painter.setFont(self._fonts[kind])
+            painter.setPen(color)
+            line_height = TEXT_STYLES[kind][2]
+            for index, line in enumerate(lines):
+                if remaining > 0:
+                    painter.drawText(QPointF(left, below + (index + 1) * line_height - 8), line[:remaining])
+                remaining -= len(line) + 1
+            below += len(lines) * line_height
+        fraction = (now - block.starts_at - block.typing_seconds) / SKETCH_DRAW_SECONDS
+        if not block.sketch or fraction <= 0:
+            return
+        painter.save()
+        painter.translate(self._sketch_origin(block, top))
+        painter.setPen(QPen(INK_COLOR, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(NODE_FILL if fraction >= 1.0 else Qt.BrushStyle.NoBrush)
+        for points in partial_subpaths(block.sketch, fraction):
+            path = QPainterPath(QPointF(*points[0]))
+            for point in points[1:]:
+                path.lineTo(QPointF(*point))
+            painter.drawPath(path)
+        painter.restore()
 
     def _paint_diagram(self, painter: QPainter, block: _Block, top: float, now: float) -> None:
         diagram = block.diagram

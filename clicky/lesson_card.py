@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetricsF,
     QGuiApplication,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
@@ -32,7 +33,19 @@ from PySide6.QtWidgets import QWidget
 
 from clicky.animation import ease_in_out
 from clicky.annotations import CIRCLE_COLOR
-from clicky.card_strokes import Point, fit_subpaths
+from clicky.card_strokes import (
+    LINK_BOX_SECONDS,
+    LINK_DRAW_SECONDS,
+    LinkRequest,
+    Point,
+    fit_subpaths,
+    link_points,
+    match_item,
+    nearest_edge_anchor,
+    partial_polyline,
+    ring_points,
+    rounded_box_points,
+)
 from clicky.diagram import LABEL_LINE_HEIGHT, Diagram, DiagramLayout, layout_diagram, parse_diagram
 from clicky.followup_chips import chips_reserve
 from clicky.fonts import mono_font, ui_font
@@ -54,6 +67,9 @@ STEP_NUMBER_GAP = 10
 SKETCH_BOX = (64, 32)
 SKETCH_GAP = 12
 SKETCH_DRAW_SECONDS = 0.4
+RING_DRAW_SECONDS = 0.6
+RING_WIDTH = 2.6
+ANCHOR_INSET = 4  # a link leaves from just inside the card's edge
 SHADOW = 12
 TITLE_BAR_HEIGHT = 40
 PADDING_X = 26
@@ -138,6 +154,12 @@ class _Block:
     sub_lines: list[str] | None = None
     sketch: list[list[Point]] | None = None  # fitted to SKETCH_BOX at its origin
     typing_seconds: float = 0.0  # a step types its text and sub-line first, then draws its sketch
+    seed: int = 0  # rings and links: keeps each hand-drawn stroke's wobble the same from frame to frame
+    box: tuple[int, int, int, int] | None = None  # a link's target on screen (global logical px)
+    ring_target: tuple[_Block, str] | None = None  # (block, scene label or "") a ring resolved to when it started
+    ring_resolved: bool = False
+    link_emitted: bool = False
+    label_rects: dict[str, QRectF] | None = None  # animation: object bounds relative to the block's top
 
     def progress(self, now: float) -> float:
         if self.reveal_seconds <= 0:
@@ -158,6 +180,7 @@ class LessonCard(QWidget):
     appeared = Signal()  # a new card just came up (the buddy is raised above it)
     moved = Signal()  # the card's window moved (dragged, or glided out of a mark's way)
     closed = Signal()  # closed with the x: stays away for the rest of this reply
+    link_started = Signal(object)  # LinkRequest: a link block's turn came; the marks layer draws it
 
     def __init__(
         self,
@@ -208,6 +231,8 @@ class LessonCard(QWidget):
         self._scene_painter = ScenePainter()
         # (label, start time, animation block): a ring around a named object in that animation, following it.
         self._highlight: tuple[str, float, _Block] | None = None
+        self._measure_painter: ScenePainter | None = None  # finds scene objects in blocks not painted yet
+        self._stroke_seed = 0
         self._wide = wide
         self.resize(self.card_width + 2 * SHADOW, self._content_height())
         self._timer = QTimer(self)
@@ -295,13 +320,123 @@ class LessonCard(QWidget):
 
     def items(self) -> list[tuple[str, str]]:
         """(kind, text) of every step, note and animation object label, in card order, for matching links and rings."""
-        found: list[tuple[str, str]] = []
+        return [(kind, text) for kind, text, _, _ in self._item_entries()]
+
+    def _item_entries(self) -> list[tuple[str, str, _Block, str]]:
+        """items() plus where each lives: (kind, text, block, scene label or "")."""
+        found: list[tuple[str, str, _Block, str]] = []
         for block in self._blocks:
             if block.kind in ("step", "note"):
-                found.append((block.kind, block.text))
+                found.append((block.kind, block.text, block, ""))
             elif block.scene is not None:
-                found.extend(("label", obj.label) for obj in block.scene.objects if obj.label)
+                found.extend(("label", obj.label, block, obj.label) for obj in block.scene.objects if obj.label)
         return found
+
+    def _resolve(self, item: str) -> tuple[_Block, str] | None:
+        entries = self._item_entries()
+        index = match_item(item, [(kind, text) for kind, text, _, _ in entries])
+        return None if index is None else (entries[index][2], entries[index][3])
+
+    def ring(self, item: str) -> None:
+        """Circle a step, note or scene object in green once everything before it is written."""
+        item = " ".join(item.split())
+        if self._accepting and item:
+            self._append_stroke("ring", item, RING_DRAW_SECONDS, None)
+
+    def link(self, item: str, box: tuple[int, int, int, int]) -> None:
+        """When its turn comes, ask for a line from `item` to `box` (global logical px) via `link_started`."""
+        item = " ".join(item.split())
+        if self._accepting and item:
+            self._append_stroke("link", item, LINK_DRAW_SECONDS + LINK_BOX_SECONDS, tuple(box))
+
+    def _append_stroke(self, kind: str, item: str, seconds: float, box: tuple[int, int, int, int] | None) -> None:
+        self._stroke_seed += 1
+        self._append(_Block(kind, item, self._next_start(), seconds, 0.0, [], seed=self._stroke_seed, box=box))
+
+    def item_rect(self, item: str) -> QRectF | None:
+        """Local rect of the step row, note or scene object `item` names (None if nothing matches)."""
+        target = self._resolve(item)
+        return None if target is None else self._target_rect(*target, time.monotonic())
+
+    def _target_rect(self, block: _Block, label: str, now: float) -> QRectF | None:
+        index = next((i for i, other in enumerate(self._blocks) if other is block), None)  # by identity
+        if index is None:
+            return None
+        top = self._block_tops(now)[index]
+        if label:
+            if block.label_rects is None:
+                self._measure_labels(block, now)
+            rect = (block.label_rects or {}).get(label.casefold().strip())
+            return None if rect is None else rect.translated(0, top)
+        left = self._text_left(block)
+        widths = [self._metrics[block.kind].horizontalAdvance(line) for line in block.lines]
+        widths += [self._metrics["subline"].horizontalAdvance(line) for line in block.sub_lines or []]
+        start = left - (STEP_NUMBER_DIAMETER + STEP_NUMBER_GAP if block.kind == "step" else NOTE_INDENT - 4)
+        return QRectF(start, top, left + max(widths, default=0.0) - start, block.height)
+
+    def _measure_labels(self, block: _Block, now: float) -> None:
+        """Paint an animation off screen to learn where its objects are (it hasn't been painted yet)."""
+        assert block.scene is not None
+        self._measure_painter = self._measure_painter or ScenePainter()
+        area = self._animation_area(0.0)
+        image = QImage(max(1, math.ceil(area.right())), max(1, math.ceil(area.bottom())), QImage.Format.Format_ARGB32)
+        painter = QPainter(image)
+        scene_time = max(0.0, min(block.scene.duration, now - block.starts_at))
+        self._measure_painter.paint(painter, area, block.scene, scene_time)
+        painter.end()
+        block.label_rects = dict(self._measure_painter.label_rects)
+
+    def anchor_for(self, item: str, toward: tuple[int, int, int, int]) -> QPoint:
+        """Global point a link leaves from: the item's row edge facing `toward`, at the item's middle; the card's
+        nearest edge when the item doesn't resolve or is scrolled out of view."""
+        local_paper = self._paper_rect()
+        origin = self.mapToGlobal(QPoint(0, 0))
+        paper = local_paper.translated(origin.x(), origin.y())
+        target = self._resolve(item)
+        rect = None if target is None else self._target_rect(*target, time.monotonic())
+        if rect is None or not local_paper.top() + TITLE_BAR_HEIGHT <= rect.center().y() <= local_paper.bottom():
+            x, y = nearest_edge_anchor((paper.left(), paper.top(), paper.right(), paper.bottom()), toward)
+            return QPoint(round(x), round(y))
+        faces_right = (toward[0] + toward[2]) / 2 >= paper.center().x()
+        x = paper.right() - ANCHOR_INSET if faces_right else paper.left() + ANCHOR_INSET
+        return QPoint(round(x), round(origin.y() + rect.center().y()))
+
+    def resolved_rings(self, now: float) -> list[QRectF]:
+        """Rects of the rings that have started and found their item (what painting draws)."""
+        return [rect for _, rect in self._ring_rects(now)]
+
+    def _ring_rects(self, now: float) -> list[tuple[_Block, QRectF]]:
+        found = []
+        for block in self._blocks:
+            if block.kind != "ring" or now < block.starts_at:
+                continue
+            if not block.ring_resolved:  # what the name means is fixed when the ring's turn comes
+                block.ring_target, block.ring_resolved = self._resolve(block.text), True
+            rect = None if block.ring_target is None else self._target_rect(*block.ring_target, now)
+            if rect is not None:
+                found.append((block, rect))
+        return found
+
+    @staticmethod
+    def _ring_stroke(block: _Block, rect: QRectF, now: float) -> list[Point]:
+        box = (rect.left(), rect.top(), rect.right(), rect.bottom())
+        return partial_polyline(ring_points(box, block.seed), ease_in_out(block.progress(now)))
+
+    def _link_tip(self, block: _Block, now: float) -> QPointF | None:
+        """The pen during a link: along the line off the card, then around the target box (local coordinates)."""
+        assert block.box is not None
+        box = (float(block.box[0]), float(block.box[1]), float(block.box[2]), float(block.box[3]))
+        elapsed = now - block.starts_at
+        if elapsed < LINK_DRAW_SECONDS:
+            anchor = self.anchor_for(block.text, block.box)
+            points = link_points((anchor.x(), anchor.y()), box, block.seed)
+            drawn = partial_polyline(points, ease_in_out(elapsed / LINK_DRAW_SECONDS))
+        else:
+            progress = (elapsed - LINK_DRAW_SECONDS) / LINK_BOX_SECONDS
+            drawn = partial_polyline(rounded_box_points(box, block.seed), progress)
+        if not drawn:
+            return None
+        return QPointF(self.mapFromGlobal(QPoint(round(drawn[-1][0]), round(drawn[-1][1]))))
 
     def set_diagram(self, spec: str) -> None:
         if not self._accepting:
@@ -451,7 +586,7 @@ class LessonCard(QWidget):
         started = [block for block in self._blocks if block.starts_at <= now]
         if not started:
             return 0.0
-        written = sum(block.height for block in started) + BLOCK_GAP * (len(started) - 1)
+        written = self._stack_height(started)
         inner_visible = self.height() - 2 * SHADOW - TITLE_BAR_HEIGHT - PADDING_TOP - PADDING_BOTTOM
         bottom = max(0.0, written - inner_visible)
         return max(0.0, bottom - self._user_scroll)
@@ -543,7 +678,13 @@ class LessonCard(QWidget):
     def _blocks_height(self) -> float:
         if not self._blocks:
             return EMPTY_CONTENT_HEIGHT
-        return sum(block.height for block in self._blocks) + BLOCK_GAP * (len(self._blocks) - 1)
+        return self._stack_height(self._blocks)
+
+    @staticmethod
+    def _stack_height(blocks: list[_Block]) -> float:
+        """Blocks one under another; rings and links take no room (no height, no gap)."""
+        tall = [block.height for block in blocks if block.height > 0]
+        return sum(tall) + BLOCK_GAP * max(0, len(tall) - 1)
 
     def _height_cap(self) -> int:
         if self._max_height_override is not None:
@@ -574,6 +715,7 @@ class LessonCard(QWidget):
         self._glide.stop()
         self.unsetCursor()
         self._highlight = None
+        self._stroke_seed = 0
         self._title = DEFAULT_TITLE
         self._fade_at = None
         self._last_writing_point = None
@@ -589,6 +731,10 @@ class LessonCard(QWidget):
         if self._fade_at is not None and self._opacity(now) <= 0:
             self._reset()
             return
+        for block in self._blocks:
+            if block.kind == "link" and not block.link_emitted and now >= block.starts_at and block.box is not None:
+                block.link_emitted = True
+                self.link_started.emit(LinkRequest(self, block.text, block.box, block.seed, block.starts_at))
         moving = any(block.is_moving(now) for block in self._blocks) or self._highlight_active(now)
         fading = self._fade_at is not None and now >= self._fade_at
         if moving or fading:
@@ -626,7 +772,8 @@ class LessonCard(QWidget):
         tops = []
         for block in self._blocks:
             tops.append(y)
-            y += block.height + BLOCK_GAP
+            if block.height > 0:
+                y += block.height + BLOCK_GAP
         return tops
 
     def _text_left(self, block: _Block) -> float:
@@ -650,6 +797,14 @@ class LessonCard(QWidget):
         for block, top in reversed(started):
             if block.progress(now) >= 1.0:
                 continue
+            if block.kind == "link":
+                return self._link_tip(block, now)
+            if block.kind == "ring":
+                rect = next((rect for ring, rect in self._ring_rects(now) if ring is block), None)
+                if rect is None:
+                    continue  # names nothing: nothing to trace
+                x, y = self._ring_stroke(block, rect, now)[-1]
+                return QPointF(x, y)
             if block.kind == "step":
                 return self._step_pen(block, top, now)
             if block.kind in TEXT_STYLES:
@@ -821,8 +976,19 @@ class LessonCard(QWidget):
                     self._paint_animation(painter, block, top, now)
             except Exception:  # one bad block must never take the card (or the app) down
                 logger.exception("Painting a %s block failed", block.kind)
+        self._paint_rings(painter, now)
         painter.restore()
         painter.end()
+
+    def _paint_rings(self, painter: QPainter, now: float) -> None:
+        painter.setPen(
+            QPen(GREEN, RING_WIDTH, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for block, rect in self._ring_rects(now):
+            points = self._ring_stroke(block, rect, now)
+            if len(points) > 1:
+                painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
 
     def _paint_close_button(self, painter: QPainter) -> None:
         button = self.close_button_rect()
@@ -1017,6 +1183,7 @@ class LessonCard(QWidget):
             painter.setOpacity(painter.opacity() * appear)
             self._paint_animation_contents(painter, area, scene, scene_time, highlight)
             painter.restore()
+            block.label_rects = {k: r.translated(0, -top) for k, r in self._scene_painter.label_rects.items()}
             return
         # Keyed on the logical size and the screen's pixel ratio: at 125% scaling the pixmap's own size is rounded,
         # so comparing it to the area would never match, and a move to another monitor needs a sharper picture.
@@ -1024,6 +1191,7 @@ class LessonCard(QWidget):
         if block.still is None or block.still_key != still_key:
             block.still = self._render_still(scene, area)
             block.still_key = still_key
+            block.label_rects = {k: r.translated(0, -top) for k, r in self._scene_painter.label_rects.items()}
         painter.drawPixmap(area.topLeft(), block.still)
 
     def _paint_animation_contents(

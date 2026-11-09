@@ -1,11 +1,20 @@
 import json
 import time
+from unittest.mock import patch
 
 import pytest
 from PySide6.QtWidgets import QApplication
 
 from clicky.icons import ICON_NAMES
-from clicky.lesson_card import DEFAULT_TITLE, SHADOW, LessonCard
+from clicky.lesson_card import (
+    DEFAULT_TITLE,
+    LINK_BOX_SECONDS,
+    LINK_DRAW_SECONDS,
+    RING_DRAW_SECONDS,
+    SHADOW,
+    LessonCard,
+    LinkRequest,
+)
 from clicky.scene import parse_scene
 
 
@@ -457,5 +466,130 @@ def test_step_paints_and_pen_moves_along_text(qt_app):
         start = card._pen_position(card._blocks[0].starts_at + 0.05)
         later = card._pen_position(card._blocks[0].starts_at + 0.2)
         assert later.x() > start.x()
+    finally:
+        card.close()
+
+
+def test_ring_waits_for_its_step_to_be_written(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("Mix dough||")
+        card.add_step("Chill overnight||")
+        card.add_step("Enclose butter||")
+        card.ring("step 3")  # spoken before step 3 is written
+        ring = card._blocks[-1]
+        assert ring.kind == "ring" and ring.reveal_seconds == RING_DRAW_SECONDS and ring.height == 0
+        assert ring.starts_at >= card._blocks[2].starts_at + card._blocks[2].reveal_seconds - 1e-6
+        assert card.item_rect("step 3") is not None
+    finally:
+        card.close()
+
+
+def test_rings_and_links_take_no_room(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("A||")
+        before = card._blocks_height()
+        card.ring("A")
+        card.link("A", (1500, 300, 1600, 380))
+        assert card._blocks_height() == before
+    finally:
+        card.close()
+
+
+def test_pen_follows_the_ring_tip(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("Mix dough||")
+        card.ring("Mix dough")
+        ring = card._blocks[-1]
+        a, b = card._pen_position(ring.starts_at + 0.1), card._pen_position(ring.starts_at + 0.4)
+        assert a != b and card.item_rect("Mix dough").adjusted(-40, -40, 40, 40).contains(b)
+        card.grab()  # paints the ring without error
+    finally:
+        card.close()
+
+
+def test_ring_on_unknown_item_draws_nothing(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("Mix dough||")
+        card.ring("nonsense")
+        assert card.resolved_rings(time.monotonic() + 5) == []
+    finally:
+        card.close()
+
+
+def test_rings_stay_until_card_clears(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("A||")
+        card.ring("A")
+        assert len(card.resolved_rings(time.monotonic() + 30)) == 1
+        card._reset()
+        assert card.resolved_rings(time.monotonic()) == []
+    finally:
+        card.close()
+
+
+def test_ring_finds_a_scene_object(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.play_animation(tiny_scene())
+        rect = card.item_rect("ball")
+        top = card._block_tops()[0]
+        assert rect is not None and card._animation_area(top).contains(rect.center())
+        card.ring("ball")
+        assert len(card.resolved_rings(time.monotonic() + 30)) == 1
+    finally:
+        card.close()
+
+
+def test_link_block_emits_once_when_its_turn_comes(qt_app):
+    card = make_card(max_height=600)
+    seen = []
+    card.link_started.connect(seen.append)
+    try:
+        card.add_step("Mix dough||")
+        card.link("Mix dough", (1500, 300, 1600, 380))
+        card._tick()
+        assert seen == []  # step still being written
+        link = card._blocks[-1]
+        assert link.kind == "link" and link.reveal_seconds == pytest.approx(LINK_DRAW_SECONDS + LINK_BOX_SECONDS)
+        with patch("clicky.lesson_card.time.monotonic", return_value=link.starts_at + 0.01):
+            card._tick()
+            card._tick()
+        assert len(seen) == 1 and isinstance(seen[0], LinkRequest)
+        assert seen[0].item == "Mix dough" and seen[0].box == (1500, 300, 1600, 380) and seen[0].card is card
+    finally:
+        card.close()
+
+
+def test_anchor_faces_target_and_falls_back_to_card_edge(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("Mix dough||")
+        card.move(100, 100)
+        right = card.anchor_for("Mix dough", (2000, 0, 2100, 50))
+        left = card.anchor_for("Mix dough", (-900, 0, -800, 50))
+        missing = card.anchor_for("nope", (2000, 0, 2100, 50))
+        assert right.x() >= card.geometry().left() + card.card_width - 40
+        assert left.x() <= card.geometry().left() + SHADOW + 40
+        assert missing.x() == card.geometry().left() + SHADOW + card.card_width
+    finally:
+        card.close()
+
+
+def test_pen_follows_link_tip_off_the_card(qt_app):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("A||")
+        card.move(0, 0)
+        card.link("A", (1500, 300, 1600, 380))
+        link = card._blocks[-1]
+        tip = card.mapToGlobal(card._pen_position(link.starts_at + LINK_DRAW_SECONDS * 0.9).toPoint())
+        assert tip.x() > card.geometry().right()
+        boxing = card.mapToGlobal(card._pen_position(link.starts_at + LINK_DRAW_SECONDS + 0.2).toPoint())
+        assert 1480 <= boxing.x() <= 1620 and 280 <= boxing.y() <= 400
     finally:
         card.close()

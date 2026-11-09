@@ -141,6 +141,7 @@ class ScenePainter:
         self.focus_point: QPointF | None = None
         self.highlight_rect: QRectF | None = None
         self.text_rects: list[QRectF] = []  # where text and labels were placed in the last frame (kept apart)
+        self.label_rects: dict[str, QRectF] = {}  # casefolded object label -> its bounds in the last frame
         self._pending_text: list[tuple[QFont, QPointF, str, QColor]] = []
 
     def paint(
@@ -149,6 +150,7 @@ class ScenePainter:
         self.focus_point = None
         self.highlight_rect = None
         self.text_rects = []
+        self.label_rects = {}
         self._pending_text = []
         self._paint_scene(painter, area, scene, t, highlight)
         if self.focus_point is not None:
@@ -193,6 +195,8 @@ class ScenePainter:
         painter.setClipRect(plot.adjusted(-6, -6, 6, 6))
         for item in scene.frame(t):
             bounds = self._paint_item(painter, mapper, item)
+            if bounds is not None and item.label:
+                self.label_rects.setdefault(item.label.casefold().strip(), QRectF(bounds))
             if (
                 wanted
                 and target is None

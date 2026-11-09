@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 Point = tuple[float, float]
 Box = tuple[float, float, float, float]  # left, top, right, bottom
@@ -11,6 +12,19 @@ LINK_GAP = 4.0
 LINK_BOW_FRACTION = 0.08
 LINK_WOBBLE = 1.2
 MIN_PREFIX_LENGTH = 3
+LINK_DRAW_SECONDS = 0.5  # the line from the card to the screen
+LINK_BOX_SECONDS = 0.4  # then the rounded box around the target
+
+
+@dataclass(frozen=True)
+class LinkRequest:
+    """A card's link block came up: draw a line from `item` on `card` to `box` (global logical px)."""
+
+    card: object
+    item: str
+    box: tuple[int, int, int, int]
+    seed: int
+    started_at: float
 
 
 def link_points(start: Point, target: Box, seed: int, segments: int = 32) -> list[Point]:

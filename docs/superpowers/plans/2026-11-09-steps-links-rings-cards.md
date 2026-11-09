@@ -64,9 +64,12 @@ A link's screen part is drawn by `AnnotationLayer` using the same pure geometry 
 
 ```python
 def test_step_tag_normalises_to_three_parts():
-    reply = parse_visual_reply("first [STEP:Mix dough|Knead until smooth|rectangle] then [STEP:Cut + roll||triangle] [STEP:Bake]")
+    reply = parse_visual_reply(
+        "first [STEP:Mix dough|Knead until smooth|rectangle] then [STEP:Cut + roll||triangle] [STEP:Bake]"
+    )
     steps = [e.text for e in reply.events if e.kind == "step"]
     assert steps == ["Mix dough|Knead until smooth|rectangle", "Cut + roll||triangle", "Bake||"]
+
 
 def test_step_sketch_path_kept_and_long_path_dropped():
     ok = parse_visual_reply("[STEP:Fold|in thirds|path:M 0 0 L 1 0 L 1 1 Z]").events[0].text
@@ -74,18 +77,25 @@ def test_step_sketch_path_kept_and_long_path_dropped():
     long_path = "path:M 0 0 " + "L 1 1 " * 80
     assert parse_visual_reply(f"[STEP:Fold||{long_path}]").events[0].text == "Fold||"
 
+
 def test_link_tag_has_item_and_box():
     event = parse_visual_reply("this [LINK:step 2:100,200,300,260] here").events[0]
     assert (event.kind, event.text, event.box, event.screen_number) == ("link", "step 2", (100, 200, 300, 260), None)
     assert parse_visual_reply("[LINK:Chill overnight:10,20,90,60:screen2]").events[0].screen_number == 2
 
+
 def test_bad_link_and_empty_ring_dropped():
     assert parse_visual_reply("[LINK:step 2:1,2,3] [LINK::1,2,30,40] [RING:  ]").events == ()
+
 
 def test_card_and_wide_title():
     events = parse_visual_reply("[TITLE:croissants|wide] a [CARD:worked example] b [CARD:more|wide]").events
     assert [(e.kind, e.text, e.label) for e in events] == [
-        ("title", "croissants", "wide"), ("card", "worked example", ""), ("card", "more", "wide")]
+        ("title", "croissants", "wide"),
+        ("card", "worked example", ""),
+        ("card", "more", "wide"),
+    ]
+
 
 def test_new_tag_limits():
     text = " ".join(f"s [STEP:step {i}] [RING:step {i}] [LINK:step {i}:1,1,50,50] [CARD:c{i}]" for i in range(10))
@@ -95,10 +105,12 @@ def test_new_tag_limits():
     assert kinds.count("link") == MAX_LINKS == 4
     assert kinds.count("card") == MAX_CARDS == 3
 
+
 def test_links_do_not_use_up_marks():
     marks = " ".join(f"[CIRCLE:{i},1,{i + 40},40]" for i in range(MAX_MARKS))
     reply = parse_visual_reply(marks + " [LINK:step 1:1,1,50,50]")
     assert sum(e.kind == "link" for e in reply.events) == 1
+
 
 def test_heard_part_keeps_reached_new_tags():
     text = "one [STEP:a] two [RING:a] three [LINK:a:1,1,40,40] four [CARD:b] five six seven eight"
@@ -171,9 +183,12 @@ def test_link_ends_on_the_target_edge_facing_the_start():
     end_x, end_y = points[-1]
     assert 292 <= end_x <= 300 and 80 <= end_y <= 120
 
+
 def test_link_bows_sideways_by_seed():
-    up = link_points((0, 0), (400, -10, 500, 10), seed=1); down = link_points((0, 0), (400, -10, 500, 10), seed=2)
+    up = link_points((0, 0), (400, -10, 500, 10), seed=1)
+    down = link_points((0, 0), (400, -10, 500, 10), seed=2)
     assert (up[16][1] > 0) != (down[16][1] > 0)
+
 
 def test_rounded_box_surrounds_the_target_and_closes():
     pts = rounded_box_points((100, 100, 200, 150), seed=3)
@@ -181,24 +196,29 @@ def test_rounded_box_surrounds_the_target_and_closes():
     assert min(xs) < 100 and max(xs) > 200 and min(ys) < 100 and max(ys) > 150
     assert math.dist(pts[0], pts[-1]) < 40
 
+
 def test_fit_subpaths_keeps_aspect_and_flips_y():
     fitted = fit_subpaths([[(0, 0), (2, 1)]], (0, 0, 64, 32))
     assert fitted[0][0] == pytest.approx((0, 32)) and fitted[0][1] == pytest.approx((64, 0))
 
+
 def test_match_item_rules():
     items = [("step", "Mix dough"), ("note", "chill overnight"), ("step", "Chill overnight"), ("label", "rain")]
     assert match_item("step 2", items) == 2
-    assert match_item("CHILL OVERNIGHT", items) == 2   # newest exact match
-    assert match_item("mix", items) == 0               # prefix
+    assert match_item("CHILL OVERNIGHT", items) == 2  # newest exact match
+    assert match_item("mix", items) == 0  # prefix
     assert match_item("rain", items) == 3
     assert match_item("step 5", items) is None and match_item("xy", items) is None
+
 
 def test_nearest_edge_anchor_faces_target():
     assert nearest_edge_anchor((0, 0, 400, 300), (900, 100, 950, 150)) == (400, 150)
     assert nearest_edge_anchor((500, 0, 900, 300), (0, 100, 50, 150)) == (500, 150)
 
+
 def test_annotations_reexports_still_work():
     from clicky.annotations import ellipse_points, partial_polyline as old
+
     assert old is partial_polyline and ellipse_points((0, 0, 10, 10), seed=1) == ring_points((0, 0, 10, 10), seed=1)
 ```
 
@@ -234,26 +254,35 @@ def test_wide_card_is_wider_and_wraps_later(qapp):
     normal, wide = LessonCard(max_height=600), LessonCard(max_height=600, wide=True)
     assert wide.card_width == 680 and normal.card_width == 420
     text = "a fairly long note that will wrap on a narrow card but not on a wide one"
-    normal.add_note(text); wide.add_note(text)
+    normal.add_note(text)
+    wide.add_note(text)
     assert len(wide._blocks[0].lines) < len(normal._blocks[0].lines)
     assert wide.width() == 680 + 2 * SHADOW
 
+
 def test_steps_number_themselves_per_card(qapp):
     card = LessonCard(max_height=600)
-    card.add_step("Mix dough|Knead until smooth|rectangle"); card.add_step("Chill overnight||")
+    card.add_step("Mix dough|Knead until smooth|rectangle")
+    card.add_step("Chill overnight||")
     assert [(b.kind, b.step_number) for b in card._blocks] == [("step", 1), ("step", 2)]
     assert card.items() == [("step", "Mix dough"), ("step", "Chill overnight")]
 
+
 def test_step_with_sub_line_is_taller_and_bad_sketch_is_dropped(qapp):
     card = LessonCard(max_height=600)
-    card.add_step("A|has a sub line|"); card.add_step("B||not_an_icon"); card.add_step("C||path:M 0 0 L")
+    card.add_step("A|has a sub line|")
+    card.add_step("B||not_an_icon")
+    card.add_step("C||path:M 0 0 L")
     assert card._blocks[0].height > card._blocks[1].height
     assert card._blocks[1].sketch is None and card._blocks[2].sketch is None
 
+
 def test_step_sketch_from_icon_and_path(qapp):
     card = LessonCard(max_height=600)
-    card.add_step(f"A||{ICON_NAMES[0]}"); card.add_step("B||path:M 0 0 L 2 0 L 2 1 Z")
+    card.add_step(f"A||{ICON_NAMES[0]}")
+    card.add_step("B||path:M 0 0 L 2 0 L 2 1 Z")
     assert card._blocks[0].sketch and card._blocks[1].sketch
+
 
 def test_step_paints_and_pen_moves_along_text(qapp):
     card = LessonCard(max_height=600)
@@ -306,47 +335,71 @@ def test_step_paints_and_pen_moves_along_text(qapp):
 ```python
 def test_ring_waits_for_its_step_to_be_written(qapp):
     card = LessonCard(max_height=600)
-    card.add_step("Mix dough||"); card.add_step("Chill overnight||"); card.add_step("Enclose butter||")
+    card.add_step("Mix dough||")
+    card.add_step("Chill overnight||")
+    card.add_step("Enclose butter||")
     card.ring("step 3")  # spoken before step 3 is written
     ring = card._blocks[-1]
     assert ring.kind == "ring" and ring.starts_at >= card._blocks[2].starts_at + card._blocks[2].reveal_seconds - 1e-6
     assert card.item_rect("step 3") is not None
 
+
 def test_pen_follows_the_ring_tip(qapp):
-    card = LessonCard(max_height=600); card.add_step("Mix dough||"); card.ring("Mix dough")
+    card = LessonCard(max_height=600)
+    card.add_step("Mix dough||")
+    card.ring("Mix dough")
     ring = card._blocks[-1]
     a, b = card._pen_position(ring.starts_at + 0.1), card._pen_position(ring.starts_at + 0.4)
     assert a != b and card.item_rect("Mix dough").adjusted(-40, -40, 40, 40).contains(b)
 
+
 def test_ring_on_unknown_item_draws_nothing(qapp):
-    card = LessonCard(max_height=600); card.add_step("Mix dough||"); card.ring("nonsense")
+    card = LessonCard(max_height=600)
+    card.add_step("Mix dough||")
+    card.ring("nonsense")
     assert card.resolved_rings(time.monotonic() + 5) == []
 
+
 def test_rings_stay_until_card_clears(qapp):
-    card = LessonCard(max_height=600); card.add_step("A||"); card.ring("A")
+    card = LessonCard(max_height=600)
+    card.add_step("A||")
+    card.ring("A")
     assert len(card.resolved_rings(time.monotonic() + 30)) == 1
-    card._reset(); assert card.resolved_rings(time.monotonic()) == []
+    card._reset()
+    assert card.resolved_rings(time.monotonic()) == []
+
 
 def test_link_block_emits_once_when_its_turn_comes(qapp):
-    card = LessonCard(max_height=600); seen = []
+    card = LessonCard(max_height=600)
+    seen = []
     card.link_started.connect(seen.append)
-    card.add_step("Mix dough||"); card.link("Mix dough", (1500, 300, 1600, 380))
-    card._tick(); assert seen == []  # step still being written
+    card.add_step("Mix dough||")
+    card.link("Mix dough", (1500, 300, 1600, 380))
+    card._tick()
+    assert seen == []  # step still being written
     link = card._blocks[-1]
     with patch("clicky.lesson_card.time.monotonic", return_value=link.starts_at + 0.01):
-        card._tick(); card._tick()
+        card._tick()
+        card._tick()
     assert len(seen) == 1 and seen[0].item == "Mix dough" and seen[0].box == (1500, 300, 1600, 380)
 
+
 def test_anchor_faces_target_and_falls_back_to_card_edge(qapp):
-    card = LessonCard(max_height=600); card.add_step("Mix dough||"); card.move(100, 100)
+    card = LessonCard(max_height=600)
+    card.add_step("Mix dough||")
+    card.move(100, 100)
     right = card.anchor_for("Mix dough", (2000, 0, 2100, 50))
     missing = card.anchor_for("nope", (2000, 0, 2100, 50))
     assert right.x() >= card.geometry().left() + card.card_width - 40
     assert missing.x() == card.geometry().left() + SHADOW + card.card_width
 
+
 def test_pen_follows_link_tip_off_the_card(qapp):
-    card = LessonCard(max_height=600); card.add_step("A||"); card.move(0, 0)
-    card.link("A", (1500, 300, 1600, 380)); link = card._blocks[-1]
+    card = LessonCard(max_height=600)
+    card.add_step("A||")
+    card.move(0, 0)
+    card.link("A", (1500, 300, 1600, 380))
+    link = card._blocks[-1]
     tip = card.mapToGlobal(card._pen_position(link.starts_at + LINK_DRAW_SECONDS * 0.9).toPoint())
     assert tip.x() > card.geometry().right()
 ```
@@ -389,8 +442,11 @@ resolved; it is what painting uses.)
 
 ```python
 def test_link_draws_line_then_box(qapp):
-    layer = AnnotationLayer(); anchor = QPoint(100, 100)
-    layer.add_link(LinkRequest(card=None, item="A", box=(500, 80, 600, 120), seed=1, started_at=time.monotonic()), lambda: anchor)
+    layer = AnnotationLayer()
+    anchor = QPoint(100, 100)
+    layer.add_link(
+        LinkRequest(card=None, item="A", box=(500, 80, 600, 120), seed=1, started_at=time.monotonic()), lambda: anchor
+    )
     window = layer.visible_windows()[0]
     kinds = [m.kind for m in window.marks]
     assert kinds == ["link_line", "link_box"]
@@ -398,20 +454,26 @@ def test_link_draws_line_then_box(qapp):
     assert box.started_at == pytest.approx(line.started_at + LINK_DRAW_SECONDS)
     assert line.color == CIRCLE_COLOR
 
+
 def test_link_start_follows_the_anchor(qapp):
-    layer = AnnotationLayer(); anchor = {"p": QPoint(100, 100)}
+    layer = AnnotationLayer()
+    anchor = {"p": QPoint(100, 100)}
     layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, time.monotonic()), lambda: anchor["p"])
-    anchor["p"] = QPoint(150, 300); layer.refresh_links()
+    anchor["p"] = QPoint(150, 300)
+    layer.refresh_links()
     line = layer.visible_windows()[0].marks[0]
     origin = layer.visible_windows()[0].screen_geometry.topLeft()
     assert line.points[0] == (150 - origin.x(), 300 - origin.y())
 
+
 def test_remove_links_of_a_card_leaves_other_marks(qapp):
-    layer = AnnotationLayer(); card = object()
+    layer = AnnotationLayer()
+    card = object()
     layer.add_link(LinkRequest(card, "A", (500, 80, 600, 120), 1, time.monotonic()), lambda: QPoint(0, 0))
     layer.add_mark(SimpleNamespace(kind="circle", box=(10, 10, 60, 40)))
     layer.remove_links_of(card)
     assert [m.kind for m in layer.visible_windows()[0].marks] == ["circle"]
+
 
 def test_links_fade_with_marks_after_the_reply(qapp):
     layer = AnnotationLayer(linger_seconds=4.0)
@@ -465,29 +527,51 @@ def test_place_beside_right_then_left_then_below():
     assert place_beside(QRect(1400, 50, 444, 400), QSize(444, 300), avail) == QPoint(940, 50)
     assert place_beside(QRect(700, 50, 704, 400), QSize(704, 300), avail).y() == 50 + 400 + 16
 
+
 def test_open_card_adds_up_to_three_and_routes_content(qapp):
     stack = CardStack()
-    stack.add_note("first"); stack.open_card("second", wide=True); stack.add_step("Mix||")
-    stack.open_card("third"); stack.open_card("fourth"); stack.add_note("still third")
+    stack.add_note("first")
+    stack.open_card("second", wide=True)
+    stack.add_step("Mix||")
+    stack.open_card("third")
+    stack.open_card("fourth")
+    stack.add_note("still third")
     cards = stack.cards()
     assert len(cards) == 3 and cards[1].card_width == 680 and cards[1].title == "second"
     assert cards[2].content_blocks()[-1] == ("note", "still third")
 
+
 def test_ring_goes_to_the_card_that_has_the_item(qapp):
-    stack = CardStack(); stack.add_step("Mix dough||"); stack.open_card("other"); stack.ring("Mix dough")
+    stack = CardStack()
+    stack.add_step("Mix dough||")
+    stack.open_card("other")
+    stack.ring("Mix dough")
     assert stack.cards()[0]._blocks[-1].kind == "ring"
 
+
 def test_clear_removes_every_card_and_reports_each(qapp):
-    stack = CardStack(); gone = []
+    stack = CardStack()
+    gone = []
     stack.card_faded.connect(gone.append)
-    stack.add_note("a"); stack.open_card("b"); stack.add_note("b"); stack.open_card("c"); stack.add_note("c")
-    for card in stack.cards(): card._reset()
+    stack.add_note("a")
+    stack.open_card("b")
+    stack.add_note("b")
+    stack.open_card("c")
+    stack.add_note("c")
+    for card in stack.cards():
+        card._reset()
     assert len(gone) == 3 and not stack.is_visible()
 
+
 def test_new_reply_starts_with_one_card(qapp):
-    stack = CardStack(); stack.add_note("a"); stack.open_card("b"); stack.add_note("b")
-    for card in stack.cards(): card._reset()
-    stack.start_reply(); stack.add_note("fresh")
+    stack = CardStack()
+    stack.add_note("a")
+    stack.open_card("b")
+    stack.add_note("b")
+    for card in stack.cards():
+        card._reset()
+    stack.start_reply()
+    stack.add_note("fresh")
     assert len([c for c in stack.cards() if c.isVisible()]) == 1
 ```
 
@@ -526,15 +610,24 @@ def test_director_routes_new_card_events(qapp):
     director.start(VisualPlan("hi", tuple(events), has_audio=True))
     assert [e.kind for e in seen] == ["title", "card", "step", "ring", "link"]
 
+
 def test_clear_all_clears_every_card_and_link(qapp):
-    stack = CardStack(); layer = AnnotationLayer()
-    stack.add_note("a"); stack.open_card("b"); stack.add_note("b")
+    stack = CardStack()
+    layer = AnnotationLayer()
+    stack.add_note("a")
+    stack.open_card("b")
+    stack.add_note("b")
     clear_all, visible = build_clear_controls(FakeDirector(), layer, stack, FakeChips(), FakeOverlay())
-    clear_all(); QTest.qWait(300)
+    clear_all()
+    QTest.qWait(300)
     assert not stack.is_visible()
 
+
 def test_chips_sit_under_the_last_card(qapp):
-    stack = CardStack(); stack.add_note("a"); stack.open_card("b"); stack.add_note("b")
+    stack = CardStack()
+    stack.add_note("a")
+    stack.open_card("b")
+    stack.add_note("b")
     assert chips_anchor(stack) == stack.cards()[1].geometry()
 ```
 
@@ -573,16 +666,25 @@ def test_prompt_teaches_steps_links_rings_cards_with_examples():
         assert COMPANION_SYSTEM_PROMPT.count(tag) >= 2, f"{tag} needs a rule and an example"
     assert "|wide" in COMPANION_SYSTEM_PROMPT
 
+
 def test_prompt_limits_match_the_parser():
     from clicky.visuals import MAX_CARDS, MAX_LINKS, MAX_RINGS, MAX_STEPS
+
     lowered = COMPANION_SYSTEM_PROMPT.lower()
-    for phrase in (f"up to {MAX_STEPS} steps", f"up to {MAX_LINKS} links", f"up to {MAX_RINGS} rings", f"at most {MAX_CARDS} cards"):
+    for phrase in (
+        f"up to {MAX_STEPS} steps",
+        f"up to {MAX_LINKS} links",
+        f"up to {MAX_RINGS} rings",
+        f"at most {MAX_CARDS} cards",
+    ):
         assert phrase in lowered
+
 
 def test_example_steps_rings_links_parse_and_use_real_icons():
     import re
     from clicky.icons import ICON_NAMES
     from clicky.visuals import parse_visual_reply
+
     examples = re.findall(r'^- user asks[^"]*"(.*)"\s*$', COMPANION_SYSTEM_PROMPT, flags=re.MULTILINE)
     events = [e for ex in examples for e in parse_visual_reply(ex).events]
     kinds = {e.kind for e in events}
@@ -590,6 +692,7 @@ def test_example_steps_rings_links_parse_and_use_real_icons():
     for e in events:
         if e.kind == "step" and e.text.split("|")[2] and not e.text.split("|")[2].startswith("path:"):
             assert e.text.split("|")[2] in ICON_NAMES
+
 
 def test_an_example_uses_a_still_scene_as_a_node_map():
     assert "node map" in COMPANION_SYSTEM_PROMPT.lower()

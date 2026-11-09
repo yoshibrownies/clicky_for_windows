@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, QPoint, QPointF, Qt, QTimer, Signal
@@ -16,7 +17,14 @@ from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen,
 from PySide6.QtWidgets import QWidget
 
 from clicky.animation import ease_in_out
-from clicky.card_strokes import partial_polyline
+from clicky.card_strokes import (
+    LINK_BOX_SECONDS,
+    LINK_DRAW_SECONDS,
+    LinkRequest,
+    link_points,
+    partial_polyline,
+    rounded_box_points,
+)
 from clicky.card_strokes import ring_points as ellipse_points
 from clicky.overlay import exclude_window_from_capture
 
@@ -35,6 +43,7 @@ DEFAULT_FADE_SECONDS = 0.6
 CLEAR_FADE_SECONDS = 0.2
 FRAME_INTERVAL_MS = 16
 LINGER_CHECK_INTERVAL_MS = 100
+LINK_WIDTH = 2.4
 
 
 def underline_points(left: float, right: float, text_bottom: float, seed: int, segments: int = 24) -> list[Point]:
@@ -61,6 +70,9 @@ class _Mark:
     fade_at: float | None = None
     fade_seconds: float = DEFAULT_FADE_SECONDS
     progress: float = field(default=0.0)
+    kind: str = ""  # "underline", "circle", "link_line", "link_box"
+    owner: object | None = None  # the card a link belongs to
+    link_id: int = 0
 
     def opacity(self, now: float) -> float:
         if self.fade_at is None or now < self.fade_at:
@@ -111,7 +123,7 @@ class _ScreenLayerWindow(QWidget):
             opacity = mark.opacity(now)
             if opacity <= 0:
                 continue
-            draw_progress = ease_in_out(min(1.0, (now - mark.started_at) / mark.draw_seconds))
+            draw_progress = ease_in_out(min(1.0, max(0.0, now - mark.started_at) / mark.draw_seconds))
             stroke = partial_polyline(mark.points, draw_progress)
             if len(stroke) < 2:
                 continue
@@ -143,6 +155,8 @@ class AnnotationLayer(QObject):
         self._windows: dict[str, _ScreenLayerWindow] = {}
         self._mark_count = 0
         self._had_marks = False
+        self._links: dict[int, tuple[LinkRequest, Callable[[], QPoint], dict[int, _ScreenLayerWindow]]] = {}
+        self._link_count = 0
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._timer.setInterval(FRAME_INTERVAL_MS)
@@ -175,6 +189,7 @@ class AnnotationLayer(QObject):
                 UNDERLINE_WIDTH,
                 time.monotonic(),
                 UNDERLINE_DRAW_SECONDS,
+                kind="underline",
             )
         else:
             mark = _Mark(
@@ -183,11 +198,86 @@ class AnnotationLayer(QObject):
                 CIRCLE_WIDTH,
                 time.monotonic(),
                 CIRCLE_DRAW_SECONDS,
+                kind="circle",
             )
         window.marks.append(mark)
         self._had_marks = True
         window.show_if_needed()
         self._timer.start(FRAME_INTERVAL_MS)
+
+    def add_link(self, request: LinkRequest, anchor: Callable[[], QPoint]) -> None:
+        """Draw a line from a card item (anchor) to the target box, then a box round it, on every screen involved."""
+        left, top, right, bottom = request.box
+        target_screen = QGuiApplication.screenAt(QPoint(round((left + right) / 2), round((top + bottom) / 2)))
+        target_screen = target_screen or QGuiApplication.primaryScreen()
+        if target_screen is None:
+            return
+        self._link_count += 1
+        link_id = self._link_count
+        windows = {id(self._window_for(target_screen)): self._window_for(target_screen)}
+        anchor_screen = QGuiApplication.screenAt(anchor())
+        if anchor_screen is not None:
+            anchor_window = self._window_for(anchor_screen)
+            windows.setdefault(id(anchor_window), anchor_window)
+        start = anchor()
+        for window in windows.values():
+            origin = window.screen_geometry.topLeft()
+            local_box = (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
+            local_start = (start.x() - origin.x(), start.y() - origin.y())
+            window.marks.append(
+                _Mark(
+                    link_points(local_start, local_box, request.seed),
+                    CIRCLE_COLOR,
+                    LINK_WIDTH,
+                    request.started_at,
+                    LINK_DRAW_SECONDS,
+                    kind="link_line",
+                    owner=request.card,
+                    link_id=link_id,
+                )
+            )
+            window.marks.append(
+                _Mark(
+                    rounded_box_points(local_box, request.seed),
+                    CIRCLE_COLOR,
+                    LINK_WIDTH,
+                    request.started_at + LINK_DRAW_SECONDS,
+                    LINK_BOX_SECONDS,
+                    kind="link_box",
+                    owner=request.card,
+                    link_id=link_id,
+                )
+            )
+            window.show_if_needed()
+        self._links[link_id] = (request, anchor, windows)
+        self._had_marks = True
+        self._timer.start(FRAME_INTERVAL_MS)
+
+    def refresh_links(self) -> None:
+        """Re-read every link's anchor and move the line's start; the timer is not started."""
+        for link_id, (request, anchor, windows) in self._links.items():
+            start = anchor()
+            left, top, right, bottom = request.box
+            for window in windows.values():
+                origin = window.screen_geometry.topLeft()
+                local_box = (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
+                local_start = (start.x() - origin.x(), start.y() - origin.y())
+                for mark in window.marks:
+                    if mark.link_id == link_id and mark.kind == "link_line":
+                        mark.points = link_points(local_start, local_box, request.seed)
+                window.update()
+
+    def remove_links_of(self, card: object) -> None:
+        """The card faded or closed: its links go at once."""
+        gone = [link_id for link_id, (request, _, _) in self._links.items() if request.card is card]
+        if not gone:
+            return
+        for window in self._windows.values():
+            window.marks = [mark for mark in window.marks if mark.link_id not in gone]
+            window.update()
+        for link_id in gone:
+            del self._links[link_id]
+        self._timer.start(FRAME_INTERVAL_MS)  # one tick hides empty windows and says `emptied`
 
     def finish(self) -> None:
         """The reply is over: keep the marks a little longer, then fade them."""
@@ -229,6 +319,9 @@ class AnnotationLayer(QObject):
         waiting_to_fade = False
         for window in self._windows.values():
             window.marks = [mark for mark in window.marks if not mark.is_gone(now)]
+        live_links = {mark.link_id for window in self._windows.values() for mark in window.marks if mark.link_id}
+        self._links = {link_id: link for link_id, link in self._links.items() if link_id in live_links}
+        for window in self._windows.values():
             if not window.marks:
                 if window.isVisible():
                     window.hide()

@@ -1,10 +1,13 @@
 import time
+from types import SimpleNamespace
 
 import pytest
+from PySide6.QtCore import QPoint
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
-from clicky.annotations import AnnotationLayer, ellipse_points, partial_polyline, underline_points
+from clicky.annotations import CIRCLE_COLOR, AnnotationLayer, ellipse_points, partial_polyline, underline_points
+from clicky.card_strokes import LINK_DRAW_SECONDS, LinkRequest
 from clicky.controller import ScreenVisualEvent
 
 
@@ -125,3 +128,58 @@ def test_layer_says_when_every_mark_is_gone(qt_app):
         assert emptied
     finally:
         layer.close_all()
+
+
+def test_link_draws_line_then_box(qt_app):
+    layer = AnnotationLayer()
+    anchor = QPoint(100, 100)
+    layer.add_link(
+        LinkRequest(card=None, item="A", box=(500, 80, 600, 120), seed=1, started_at=time.monotonic()), lambda: anchor
+    )
+    window = layer.visible_windows()[0]
+    kinds = [m.kind for m in window.marks]
+    assert kinds == ["link_line", "link_box"]
+    line, box = window.marks
+    assert box.started_at == pytest.approx(line.started_at + LINK_DRAW_SECONDS)
+    assert line.color == CIRCLE_COLOR
+    layer.close_all()
+
+
+def test_link_start_follows_the_anchor(qt_app):
+    layer = AnnotationLayer()
+    anchor = {"p": QPoint(100, 100)}
+    layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, time.monotonic()), lambda: anchor["p"])
+    layer._timer.stop()
+    anchor["p"] = QPoint(150, 300)
+    layer.refresh_links()
+    assert not layer.is_animating
+    line = layer.visible_windows()[0].marks[0]
+    origin = layer.visible_windows()[0].screen_geometry.topLeft()
+    assert line.points[0] == (150 - origin.x(), 300 - origin.y())
+    layer.close_all()
+
+
+def test_remove_links_of_a_card_leaves_other_marks(qt_app):
+    layer = AnnotationLayer()
+    card = object()
+    layer.add_link(LinkRequest(card, "A", (500, 80, 600, 120), 1, time.monotonic()), lambda: QPoint(0, 0))
+    layer.add_mark(SimpleNamespace(kind="circle", box=(10, 10, 60, 40)))
+    layer.remove_links_of(card)
+    assert [m.kind for m in layer.visible_windows()[0].marks] == ["circle"]
+    layer.close_all()
+
+
+def test_links_fade_with_marks_after_the_reply(qt_app):
+    layer = AnnotationLayer(linger_seconds=4.0)
+    layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, time.monotonic()), lambda: QPoint(0, 0))
+    layer.finish()
+    assert all(m.fade_at is not None for m in layer.visible_windows()[0].marks)
+    layer.close_all()
+
+
+def test_a_link_starting_later_paints_nothing_yet(qt_app):
+    layer = AnnotationLayer()
+    layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, time.monotonic() + 5), lambda: QPoint(0, 0))
+    window = layer.visible_windows()[0]
+    window.grab()  # a negative elapsed time must not raise or draw
+    layer.close_all()

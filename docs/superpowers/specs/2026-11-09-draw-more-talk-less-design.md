@@ -1,4 +1,4 @@
-# Draw more, talk less: short drawing tags and starting early
+# Draw more (same talk): short drawing tags, a large sketch library, and starting early
 
 Date: 2026-11-09 · Status: awaiting Yoshi's approval (builder-checked) · Size: project · Approach picked by Yoshi: B (short tags + play early)
 
@@ -34,14 +34,16 @@ Spoken text was 470–810 characters each time. Root causes:
    replies), not just notes.
 3. **Step sketches appear** on every step.
 4. **More cards when it helps**: a worked example, a comparison, or the code-in-action goes on its own card.
-5. **Less talk**: shorter spoken answers; the drawings carry the detail.
+5. **Talk the same amount as today** (Yoshi, 2026-11-09: "draws more and talks the SAME amount"): spoken answers stay
+   about as long as now (~470–810 characters in the evidence); the extra drawing is added on top, not traded for speech.
 6. **Never more than 15 s** from the end of the question (key released, or follow-up chip tapped) to the first sound.
 
 ## Non-goals
 - A second model request (approach C, rejected: doubles cost, drawings lag, two answers may disagree).
 - Changing the model or the Worker.
-- Photos (still deferred).
-- Topic-specific drawings. The short tags and new figures stay general (AGENTS.md: "do not overfit").
+- Photos fetched from the internet at answer time (still deferred). Pre-loaded pictures shipped with Clicky are in scope (section 2).
+- Hand-made topic-specific drawings or worked examples in the prompt (AGENTS.md: "do not overfit"). A large general
+  icon library that covers many topics is fine: Yoshi asked for "a large library of pre loaded sketches or images".
 
 ## Anti-goals
 - Answers that start later than 15 s, ever.
@@ -80,21 +82,31 @@ Rules (my calls, see "Calls"):
   `[RING:label]` and `[HIGHLIGHT:label]` can point at its parts (e.g. `[RING:database]`).
 - Full `<scene>` blocks stay for anything the templates can't show.
 
-### 2. Step sketches that actually appear
-- Grow the figure library from 8 to about 30 **general** figures that suit everyday and technical steps: e.g. cup,
-  drop, flame, box, database, server, laptop, phone, document, list, scale, timer, thermometer, magnifier, lock, key,
-  globe, book, chart, money, leaf, pot, knife, filter, arrow-loop, cloud, folder, envelope (final list is the
-  builder's, all general-purpose, each a few simple outlines).
-- The prompt requires a sketch on **every** step: the closest figure, or a tiny `path:` drawing when none fits.
+### 2. A large pre-loaded sketch library, and step sketches that actually appear
+- Ship a **large open-licence line-icon set** with Clicky (Yoshi: "Feel free to add a large library of pre loaded
+  sketches or images"). Pick: **Lucide** (ISC licence, ~1,500 consistent outline icons, each with search tags, e.g.
+  `coffee`, `database`, `server`, `flame`, `timer`, `scale`, `filter`). Its single-stroke outline style matches the
+  card's hand-drawn look. (My call; Tabler, MIT, ~5,000 icons, is the fallback if Lucide's licence or format blocks.)
+- A one-off script (`scripts/build_icon_library.py`) converts the icon SVGs into Clicky's own path data (lines,
+  curves; arcs/circles/rects approximated into curves) and writes one data file in the repo
+  (`clicky/icon_library.json`, plus the licence text). Nothing is downloaded at run time. The download of the icon
+  package during the build needs Yoshi's go-ahead (part of approving this design).
+- **Lookup by meaning, not exact name**: a sketch or figure name is matched against icon names and tags
+  (`coffee cup` → `coffee`, `heat water` → `flame`/`kettle`), with a plain best-match score and the existing 8 hand-made
+  figures kept. So the prompt does not list 1,500 names: it says "name the thing in 1–2 words" and Clicky finds the
+  closest picture. Unknown words fall back to the generic marker below.
+- Icons can be used everywhere a figure can: step sketches, scene `icon` objects, and the short drawing tags (e.g.
+  `EXCHANGE` boxes show a matching icon above their label: app → laptop, database → database).
+- The prompt requires a sketch on **every** step (1–2 words naming the thing), or a tiny `path:` drawing.
 - If a step still arrives without a sketch, the card draws a small generic marker (numbered dot trail) instead of
   nothing, so steps never look bare. (My call.)
 
-### 3. Prompt: draw throughout, talk less
+### 3. Prompt: draw throughout, same amount of talk
 - Every sentence or step gets a visual (a note, step, ring, link, short drawing tag or scene) placed right after it.
 - Code questions: show the code doing its job with a short drawing tag (`MERGE`/`SPLIT`/`CHANGE`/`EXCHANGE`) or a
   scene, and use `[LINK]` to tie it to the code on screen when the code is visible.
 - Use a second card for a worked example, a comparison, or code in action.
-- Spoken answer target: about 2–5 short sentences (≈ 250–450 characters); detail goes into the drawings.
+- Keep the spoken answer as long as today (no new length limit); add the drawings alongside it.
 - Prefer short drawing tags over full scenes; full scenes only when no template fits.
 - Examples updated: one code example (`.join` with MERGE + LINK), one systems example (EXCHANGE), one procedure
   (STEP with sketches on every step), one worked-example-on-a-second-card. All parse (tested).
@@ -141,17 +153,17 @@ Today the controller waits for the whole reply and the whole speech audio before
 - Live check (scripted against the Worker, same four questions plus "how does a for loop add up a list?"):
   - visuals per sentence ≥ 1 on average; every step has a sketch; code questions contain a short drawing tag;
   - the worked-example question opens a second card;
-  - spoken text ≤ ~450 chars on average;
+  - spoken text about as long as today's (≈ 470–810 chars), not shorter;
   - time to first sound (including Kokoro) < 15 s on every question, from the timing log.
 - Rendered screenshots of each short tag mid-animation and at the end.
-- If the live check misses on model behaviour (talk too long, missing sketches, no second card), tune the prompt up
+- If the live check misses on model behaviour (talk much shorter or longer than today, missing sketches, no second card), tune the prompt up
   to three rounds; then ship with the measured numbers reported, and list what still misses. The 15 s limit is the
   exception: it must pass on every question before shipping.
 
 ## Calls I made (Yoshi didn't decide these; check them)
 - The five templates (MERGE, SPLIT, EXCHANGE, CHANGE, COMPARE) and their syntax; up to 6 per reply.
-- ~30 general figures; a generic marker when a step has no sketch.
-- Spoken answer ≈ 2–5 sentences.
+- Lucide as the pre-loaded icon library (Tabler fallback), matched by name/tags; a generic marker when nothing matches.
+- Spoken length unchanged from today (Yoshi's direction).
 - A pending animation waits until speech end + 2 s, then is dropped.
 - At 15 s with no complete sentence: a short holding line in the Windows voice.
 - Sentence-by-sentence speech only if the live timing shows it's needed; progress then combines across clips.

@@ -87,17 +87,35 @@ def _screen_rect(card) -> QRect:
     return screen.availableGeometry()
 
 
-def test_new_card_avoids_marks_drawn_before_it_opened(qt_app):
+class _WideScreen:
+    @staticmethod
+    def availableGeometry() -> QRect:  # noqa: N802 (Qt name)
+        return QRect(0, 0, 1920, 1080)
+
+
+class _FakeGuiApplication:
+    @staticmethod
+    def screenAt(point):  # noqa: N802 (Qt name)
+        return _WideScreen()
+
+    @staticmethod
+    def primaryScreen():  # noqa: N802 (Qt name)
+        return _WideScreen()
+
+
+def test_new_card_avoids_marks_drawn_before_it_opened(qt_app, monkeypatch):
+    monkeypatch.setattr("clicky.card_stack.QGuiApplication", _FakeGuiApplication)
     stack = make_stack()
     stack.add_note("first")
     first = stack.cards()[0]
-    available = _screen_rect(first)
-    mark = QRect(first.geometry().right() + 1, first.geometry().top(), 200, 200)
-    mark = mark.intersected(available) if mark.isValid() else mark
+    first.move(100, 50)
+    right_spot = QPoint(first.geometry().right() + 1 + 16, first.geometry().top())
+    mark = QRect(right_spot, first.size())  # exactly where card 2 would go
     stack.avoid(mark)
     stack.open_card("second")
     stack.add_note("x")
     second = stack.cards()[1]
+    assert second.pos() != right_spot
     assert not second.geometry().intersects(mark)
 
 
@@ -125,16 +143,18 @@ def test_reused_visible_spare_gets_spot_and_width(qt_app):
     assert spare.pos() == expected
 
 
-def test_third_card_never_lands_on_the_first(qt_app):
+def test_third_card_never_lands_on_the_first(qt_app, monkeypatch):
+    monkeypatch.setattr("clicky.card_stack.QGuiApplication", _FakeGuiApplication)
     stack = make_stack()
     stack.add_note("first")
     first = stack.cards()[0]
-    available = _screen_rect(first)
-    first.move(available.left() + 10, available.top() + 10)
+    width = first.width()
+    right_edge_x = 1920 - width - 5
+    first.move(right_edge_x - 16 - width, 50)  # card 2 lands right of it, against the right edge
     stack.open_card("second")
     stack.add_note("two")
     second = stack.cards()[1]
-    second.move(available.right() - second.width() - 5, available.top() + 10)
+    assert second.geometry().right() + 1 + 16 + width > 1920  # nothing fits right of card 2
     stack.open_card("third")
     stack.add_note("three")
     third = stack.cards()[2]

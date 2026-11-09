@@ -151,3 +151,58 @@ def test_prompt_says_a_rect_needs_a_centre_pivot_to_spin():
     start = lowered.index("- make it move:")
     bullet = lowered[start : lowered.index("\n", start)]
     assert 'pivot "center"' in bullet
+
+
+def test_prompt_teaches_steps_links_rings_cards_with_examples():
+    for tag in ("[STEP:", "[LINK:", "[RING:", "[CARD:"):
+        assert COMPANION_SYSTEM_PROMPT.count(tag) >= 2, f"{tag} needs a rule and an example"
+    assert "|wide" in COMPANION_SYSTEM_PROMPT
+
+
+def test_prompt_limits_match_the_parser():
+    from clicky.visuals import MAX_CARDS, MAX_LINKS, MAX_RINGS, MAX_STEPS
+
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    for phrase in (
+        f"up to {MAX_STEPS} steps",
+        f"up to {MAX_LINKS} links",
+        f"up to {MAX_RINGS} rings",
+        f"at most {MAX_CARDS} cards",
+    ):
+        assert phrase in lowered
+
+
+def test_example_steps_rings_links_parse_and_use_real_icons():
+    import re
+
+    from clicky.icons import ICON_NAMES
+    from clicky.visuals import parse_visual_reply
+
+    examples = re.findall(r'^- user asks[^"]*"(.*)"\s*$', COMPANION_SYSTEM_PROMPT, flags=re.MULTILINE)
+    events = [e for ex in examples for e in parse_visual_reply(ex).events]
+    kinds = {e.kind for e in events}
+    assert {"step", "ring", "link"} <= kinds
+    for e in events:
+        if e.kind == "step" and e.text.split("|")[2] and not e.text.split("|")[2].startswith("path:"):
+            assert e.text.split("|")[2] in ICON_NAMES
+
+
+def test_an_example_uses_a_still_scene_as_a_node_map():
+    assert "node map" in COMPANION_SYSTEM_PROMPT.lower()
+
+
+def test_node_map_example_scene_parses_and_its_ring_names_a_label():
+    import re
+
+    from clicky.scene import parse_scene
+    from clicky.visuals import parse_visual_reply
+
+    examples = re.findall(r'^- user asks[^"]*"(.*)"\s*$', COMPANION_SYSTEM_PROMPT, flags=re.MULTILINE)
+    mapped = [ex for ex in examples if "|wide]" in ex and "<scene" in ex]
+    assert mapped
+    for ex in mapped:
+        reply = parse_visual_reply(ex)
+        scene = parse_scene(next(e.text for e in reply.events if e.kind == "animate"))
+        assert scene is not None and scene.frame(scene.duration / 2)
+        rings = [e.text for e in reply.events if e.kind == "ring"]
+        assert rings and all(f'"label": "{name}"' in ex for name in rings)

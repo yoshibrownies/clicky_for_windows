@@ -83,7 +83,7 @@ def test_library_outlines_stand_upright():
     assert top_points and all(abs(x) < 0.05 for x in top_points)
 
 
-@pytest.mark.parametrize("words", ["not an icon", "a b c", "request response", "flibbertigibbet", "the", "a"])
+@pytest.mark.parametrize("words", ["not an icon", "a b c", "flibbertigibbet", "the", "a"])
 def test_unknown_or_empty_words_find_nothing(words):
     assert find_icon(words) is None and icon_subpaths(words) is None
 
@@ -122,3 +122,21 @@ def test_icon_subpaths_prefers_hand_made_figures_for_any_case():
     from clicky.icons import _build_icon
 
     assert icon_subpaths(" Gear ") == _build_icon("gear")
+
+
+@pytest.mark.parametrize(
+    ("words", "expected"),
+    [
+        ("coffee beans", "coffee"),  # no icon is named "beans" exactly, so the coffee word decides
+        ("paper filter", "filter"),
+        ("hot water", "droplet"),  # "water" aliases to a droplet; "hot" is no icon
+        ("mug of tea", "coffee"),
+        ("heat water", "flame"),
+    ],
+)
+def test_short_phrases_fall_back_to_the_word_that_names_an_icon(words, expected):
+    assert find_icon(words) == expected
+
+
+def test_a_phrase_of_words_that_name_no_icon_finds_nothing():
+    assert find_icon("flibber gibbet wibble") is None

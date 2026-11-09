@@ -158,6 +158,9 @@ ICON_ALIASES: dict[str, str] = {
     "cpu": "cpu",
     "storage": "database",
     "gear": "cog",
+    "mug": "coffee",
+    "tea": "coffee",
+    "cup": "coffee",
 }
 
 
@@ -211,6 +214,11 @@ def find_icon(words) -> str | None:
     for token in tokens if several else ():
         if ICON_ALIASES.get(token) in library:
             return ICON_ALIASES[token]
+    if several:  # the head noun is usually last: "coffee beans" -> a coffee icon only if no icon is named "beans"
+        for token in reversed(tokens):
+            named = sorted((name for name in library if token in name.split("-")), key=lambda n: (len(n), n))
+            if named:
+                return named[0]
     return best[1] if best else None
 
 

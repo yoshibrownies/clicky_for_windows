@@ -875,3 +875,23 @@ def test_a_quota_error_from_the_early_voice_request_also_stops_elevenlabs(qt_app
     ask(controller)
     wait_until(lambda: len(player.spoken_texts) == 2)
     assert len(services.spoken) == 1
+
+
+def test_link_box_is_mapped_to_the_screen_and_keeps_its_item():
+    from clicky.controller import build_visual_plan
+
+    capture = ScreenCapture(b"jpeg", "label", 1000, 500, ScreenGeometry(0, 0, 2000, 1000), True)
+    _, _, events = build_visual_plan("see [LINK:step 1:100,100,200,150] here", [capture])
+    assert len(events) == 1
+    assert (events[0].kind, events[0].text, events[0].box) == ("link", "step 1", (200, 200, 400, 300))
+
+
+def test_step_ring_card_pass_through_with_label():
+    from clicky.controller import build_visual_plan
+
+    _, _, events = build_visual_plan("[STEP:a] [RING:a] [CARD:x|wide]", [PRIMARY])
+    assert [(e.kind, e.text, e.label) for e in events] == [
+        ("step", "a||", ""),
+        ("ring", "a", ""),
+        ("card", "x", "wide"),
+    ]

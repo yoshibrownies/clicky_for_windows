@@ -74,7 +74,7 @@ class PointTarget:
 class ScreenVisualEvent:
     """A visual tag mapped onto the desktop (Qt global logical coordinates), ready to draw."""
 
-    kind: str  # "point" | "underline" | "circle" | "note" | "diagram"
+    kind: str  # "point" | "underline" | "circle" | "link" | "note" | "diagram" | "step" | "ring" | "card" | ...
     fraction: float
     box: tuple[int, int, int, int] | None = None
     point: tuple[int, int] | None = None
@@ -165,8 +165,22 @@ def build_visual_plan(
         return map_image_point_to_screen(image_point, (capture.image_width, capture.image_height), capture.geometry)
 
     for event in visual_reply.events:
-        if event.kind in ("note", "diagram", "animate", "title", "heading", "formula", "followup", "highlight"):
-            screen_events.append(ScreenVisualEvent(kind=event.kind, fraction=event.fraction, text=event.text))
+        if event.kind in (
+            "note",
+            "diagram",
+            "animate",
+            "title",
+            "heading",
+            "formula",
+            "followup",
+            "highlight",
+            "step",
+            "ring",
+            "card",
+        ):
+            screen_events.append(
+                ScreenVisualEvent(kind=event.kind, fraction=event.fraction, text=event.text, label=event.label)
+            )
             continue
         capture = capture_for(event.screen_number)
         if capture is None:
@@ -187,7 +201,12 @@ def build_visual_plan(
             left, top = to_screen(capture, (event.box[0], event.box[1]))
             right, bottom = to_screen(capture, (event.box[2], event.box[3]))
             screen_events.append(
-                ScreenVisualEvent(kind=event.kind, fraction=event.fraction, box=(left, top, right, bottom))
+                ScreenVisualEvent(
+                    kind=event.kind,
+                    fraction=event.fraction,
+                    box=(left, top, right, bottom),
+                    text=event.text if event.kind == "link" else "",
+                )
             )
     return visual_reply.spoken_text, legacy_point, tuple(screen_events)
 

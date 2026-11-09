@@ -1,6 +1,15 @@
 import pytest
 
-from clicky.visuals import MAX_MARKS, MAX_NOTES, parse_visual_reply
+from clicky.visuals import (
+    MAX_CARDS,
+    MAX_LINKS,
+    MAX_MARKS,
+    MAX_NOTES,
+    MAX_RINGS,
+    MAX_STEPS,
+    heard_part,
+    parse_visual_reply,
+)
 
 
 def test_plain_text_has_no_events():
@@ -273,3 +282,57 @@ def test_heard_part_does_not_add_the_next_word_when_cut_between_words():
     from clicky.visuals import heard_part
 
     assert heard_part("alpha bravo charlie delta", 5.2 / 25) == "alpha"
+
+
+def test_step_tag_normalises_to_three_parts():
+    reply = parse_visual_reply(
+        "first [STEP:Mix dough|Knead until smooth|rectangle] then [STEP:Cut + roll||triangle] [STEP:Bake]"
+    )
+    steps = [e.text for e in reply.events if e.kind == "step"]
+    assert steps == ["Mix dough|Knead until smooth|rectangle", "Cut + roll||triangle", "Bake||"]
+
+
+def test_step_sketch_path_kept_and_long_path_dropped():
+    ok = parse_visual_reply("[STEP:Fold|in thirds|path:M 0 0 L 1 0 L 1 1 Z]").events[0].text
+    assert ok.endswith("|path:M 0 0 L 1 0 L 1 1 Z")
+    long_path = "path:M 0 0 " + "L 1 1 " * 80
+    assert parse_visual_reply(f"[STEP:Fold||{long_path}]").events[0].text == "Fold||"
+
+
+def test_link_tag_has_item_and_box():
+    event = parse_visual_reply("this [LINK:step 2:100,200,300,260] here").events[0]
+    assert (event.kind, event.text, event.box, event.screen_number) == ("link", "step 2", (100, 200, 300, 260), None)
+    assert parse_visual_reply("[LINK:Chill overnight:10,20,90,60:screen2]").events[0].screen_number == 2
+
+
+def test_bad_link_and_empty_ring_dropped():
+    assert parse_visual_reply("[LINK:step 2:1,2,3] [LINK::1,2,30,40] [RING:  ]").events == ()
+
+
+def test_card_and_wide_title():
+    events = parse_visual_reply("[TITLE:croissants|wide] a [CARD:worked example] b [CARD:more|wide]").events
+    assert [(e.kind, e.text, e.label) for e in events] == [
+        ("title", "croissants", "wide"),
+        ("card", "worked example", ""),
+        ("card", "more", "wide"),
+    ]
+
+
+def test_new_tag_limits():
+    text = " ".join(f"s [STEP:step {i}] [RING:step {i}] [LINK:step {i}:1,1,50,50] [CARD:c{i}]" for i in range(10))
+    kinds = [e.kind for e in parse_visual_reply(text).events]
+    assert kinds.count("step") == MAX_STEPS == 8
+    assert kinds.count("ring") == MAX_RINGS == 6
+    assert kinds.count("link") == MAX_LINKS == 4
+    assert kinds.count("card") == MAX_CARDS == 3
+
+
+def test_links_do_not_use_up_marks():
+    marks = " ".join(f"[CIRCLE:{i},1,{i + 40},40]" for i in range(MAX_MARKS))
+    reply = parse_visual_reply(marks + " [LINK:step 1:1,1,50,50]")
+    assert sum(e.kind == "link" for e in reply.events) == 1
+
+
+def test_heard_part_keeps_reached_new_tags():
+    text = "one [STEP:a] two [RING:a] three [LINK:a:1,1,40,40] four [CARD:b] five six seven eight"
+    assert "[CARD:b]" in heard_part(text, 0.75) and "[STEP:a]" in heard_part(text, 0.75)

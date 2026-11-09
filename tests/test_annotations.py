@@ -2,13 +2,24 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from clicky.annotations import CIRCLE_COLOR, AnnotationLayer, ellipse_points, partial_polyline, underline_points
 from clicky.card_strokes import LINK_DRAW_SECONDS, LinkRequest
 from clicky.controller import ScreenVisualEvent
+
+
+class _FakeScreen:
+    def __init__(self, name, geometry):
+        self._name, self._geometry = name, geometry
+
+    def name(self):
+        return self._name
+
+    def geometry(self):
+        return self._geometry
 
 
 def pump(seconds: float) -> None:
@@ -182,4 +193,59 @@ def test_a_link_starting_later_paints_nothing_yet(qt_app):
     layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, time.monotonic() + 5), lambda: QPoint(0, 0))
     window = layer.visible_windows()[0]
     window.grab()  # a negative elapsed time must not raise or draw
+    layer.close_all()
+
+
+def _raise():
+    raise RuntimeError("card gone")
+
+
+def test_add_link_with_a_bad_anchor_draws_only_the_box(qt_app):
+    for bad in (_raise, lambda: None):
+        layer = AnnotationLayer()
+        layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, time.monotonic()), bad)
+        assert [m.kind for m in layer.visible_windows()[0].marks] == ["link_box"]
+        layer.close_all()
+
+
+def test_refresh_keeps_last_good_line_and_other_links_still_refresh(qt_app):
+    layer = AnnotationLayer()
+    bad = {"fn": lambda: QPoint(100, 100)}
+    good = {"p": QPoint(10, 10)}
+    layer.add_link(LinkRequest("a", "A", (500, 80, 600, 120), 1, time.monotonic()), lambda: bad["fn"]())
+    layer.add_link(LinkRequest("b", "B", (500, 200, 600, 240), 2, time.monotonic()), lambda: good["p"])
+    window = layer.visible_windows()[0]
+    before = next(m for m in window.marks if m.kind == "link_line" and m.owner == "a").points
+    for broken in (_raise, lambda: None):
+        bad["fn"] = broken
+        good["p"] = QPoint(33, 44)
+        layer.refresh_links()
+        origin = window.screen_geometry.topLeft()
+        line_a = next(m for m in window.marks if m.kind == "link_line" and m.owner == "a")
+        line_b = next(m for m in window.marks if m.kind == "link_line" and m.owner == "b")
+        assert line_a.points == before
+        assert line_b.points[0] == (33 - origin.x(), 44 - origin.y())
+        good["p"] = QPoint(10, 10)
+    layer.close_all()
+
+
+def test_link_follows_the_anchor_onto_another_screen(qt_app, monkeypatch):
+    layer = AnnotationLayer()
+    real_screen = QGuiApplication.primaryScreen()
+    other = _FakeScreen("other", QRect(5000, 0, 800, 600))
+    monkeypatch.setattr(QGuiApplication, "screenAt", staticmethod(lambda p: other if p.x() >= 5000 else real_screen))
+    anchor = {"p": QPoint(100, 100)}
+    layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, time.monotonic()), lambda: anchor["p"])
+    assert len(layer._windows) == 1
+    layer.finish()
+    anchor["p"] = QPoint(5100, 50)
+    layer.refresh_links()
+    assert len(layer._windows) == 2
+    new_window = next(w for w in layer._windows.values() if w.screen_geometry.x() == 5000)
+    line = next(m for m in new_window.marks if m.kind == "link_line")
+    assert line.points[0] == (100, 50)
+    assert line.fade_at is not None
+    anchor["p"] = QPoint(100, 100)
+    layer.refresh_links()
+    assert not new_window.marks
     layer.close_all()

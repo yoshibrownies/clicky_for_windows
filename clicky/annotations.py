@@ -206,27 +206,104 @@ class AnnotationLayer(QObject):
         self._timer.start(FRAME_INTERVAL_MS)
 
     def add_link(self, request: LinkRequest, anchor: Callable[[], QPoint]) -> None:
-        """Draw a line from a card item (anchor) to the target box, then a box round it, on every screen involved."""
-        left, top, right, bottom = request.box
-        target_screen = QGuiApplication.screenAt(QPoint(round((left + right) / 2), round((top + bottom) / 2)))
-        target_screen = target_screen or QGuiApplication.primaryScreen()
+        """Draw a line from a card item (anchor) to the target box, then a box round it, on every screen involved.
+
+        If the anchor raises or returns None, only the target box is drawn (no line); a later refresh adds the line.
+        """
+        target_screen = self._screen_of_box(request.box)
         if target_screen is None:
             return
         self._link_count += 1
         link_id = self._link_count
-        windows = {id(self._window_for(target_screen)): self._window_for(target_screen)}
-        anchor_screen = QGuiApplication.screenAt(anchor())
-        if anchor_screen is not None:
-            anchor_window = self._window_for(anchor_screen)
-            windows.setdefault(id(anchor_window), anchor_window)
-        start = anchor()
+        start = self._read_anchor(anchor)
+        windows = self._link_windows(target_screen, start)
         for window in windows.values():
-            origin = window.screen_geometry.topLeft()
-            local_box = (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
-            local_start = (start.x() - origin.x(), start.y() - origin.y())
-            window.marks.append(
+            self._add_link_marks(window, link_id, request, start)
+        self._links[link_id] = (request, anchor, windows)
+        self._had_marks = True
+        self._timer.start(FRAME_INTERVAL_MS)
+
+    def refresh_links(self) -> None:
+        """Re-read every link's anchor and move the line's start, following it across screens; no timer is started."""
+        for link_id, (request, anchor, old_windows) in list(self._links.items()):
+            start = self._read_anchor(anchor)
+            if start is None:
+                continue  # keep the last good drawing
+            target_screen = self._screen_of_box(request.box)
+            if target_screen is None:
+                continue
+            windows = self._link_windows(target_screen, start)
+            template = next((m for w in old_windows.values() for m in w.marks if m.link_id == link_id), None)
+            for key, window in old_windows.items():
+                if key not in windows:
+                    window.marks = [mark for mark in window.marks if mark.link_id != link_id]
+                    window.update()
+            for window in windows.values():
+                lines = [m for m in window.marks if m.link_id == link_id and m.kind == "link_line"]
+                if lines:
+                    lines[0].points = self._local_link_line(window, request, start)
+                else:
+                    self._add_link_marks(window, link_id, request, start, template)
+                window.update()
+            self._links[link_id] = (request, anchor, windows)
+
+    @staticmethod
+    def _read_anchor(anchor: Callable[[], QPoint]) -> QPoint | None:
+        try:
+            start = anchor()
+        except Exception:
+            logger.warning("link anchor raised", exc_info=True)
+            return None
+        if start is None:
+            logger.warning("link anchor returned None")
+        return start
+
+    @staticmethod
+    def _screen_of_box(box: tuple[int, int, int, int]) -> QScreen | None:
+        left, top, right, bottom = box
+        screen = QGuiApplication.screenAt(QPoint(round((left + right) / 2), round((top + bottom) / 2)))
+        return screen or QGuiApplication.primaryScreen()
+
+    def _link_windows(self, target_screen: QScreen, start: QPoint | None) -> dict[str, _ScreenLayerWindow]:
+        """The layer windows a link crosses: the target's screen and, when different, the anchor's."""
+        screens = [target_screen]
+        anchor_screen = QGuiApplication.screenAt(start) if start is not None else None
+        if anchor_screen is not None:
+            screens.append(anchor_screen)
+        windows: dict[str, _ScreenLayerWindow] = {}
+        for screen in screens:
+            key = self._window_key(screen)
+            if key not in windows:
+                windows[key] = self._window_for(screen)
+        return windows
+
+    @staticmethod
+    def _local_link_line(window: _ScreenLayerWindow, request: LinkRequest, start: QPoint) -> list[Point]:
+        origin = window.screen_geometry.topLeft()
+        left, top, right, bottom = request.box
+        local_box = (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
+        return link_points((start.x() - origin.x(), start.y() - origin.y()), local_box, request.seed)
+
+    def _add_link_marks(
+        self,
+        window: _ScreenLayerWindow,
+        link_id: int,
+        request: LinkRequest,
+        start: QPoint | None,
+        template: _Mark | None = None,
+    ) -> None:
+        """Add a link's line (when it has a start) and box marks to a window, in that window's local coordinates.
+
+        `template` is an existing mark of the link whose fade timing the new marks copy.
+        """
+        origin = window.screen_geometry.topLeft()
+        left, top, right, bottom = request.box
+        local_box = (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
+        new_marks: list[_Mark] = []
+        if start is not None:
+            new_marks.append(
                 _Mark(
-                    link_points(local_start, local_box, request.seed),
+                    self._local_link_line(window, request, start),
                     CIRCLE_COLOR,
                     LINK_WIDTH,
                     request.started_at,
@@ -236,7 +313,8 @@ class AnnotationLayer(QObject):
                     link_id=link_id,
                 )
             )
-            window.marks.append(
+        if not any(m.link_id == link_id and m.kind == "link_box" for m in window.marks):
+            new_marks.append(
                 _Mark(
                     rounded_box_points(local_box, request.seed),
                     CIRCLE_COLOR,
@@ -248,24 +326,11 @@ class AnnotationLayer(QObject):
                     link_id=link_id,
                 )
             )
-            window.show_if_needed()
-        self._links[link_id] = (request, anchor, windows)
-        self._had_marks = True
-        self._timer.start(FRAME_INTERVAL_MS)
-
-    def refresh_links(self) -> None:
-        """Re-read every link's anchor and move the line's start; the timer is not started."""
-        for link_id, (request, anchor, windows) in self._links.items():
-            start = anchor()
-            left, top, right, bottom = request.box
-            for window in windows.values():
-                origin = window.screen_geometry.topLeft()
-                local_box = (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
-                local_start = (start.x() - origin.x(), start.y() - origin.y())
-                for mark in window.marks:
-                    if mark.link_id == link_id and mark.kind == "link_line":
-                        mark.points = link_points(local_start, local_box, request.seed)
-                window.update()
+        if template is not None:
+            for mark in new_marks:
+                mark.fade_at, mark.fade_seconds = template.fade_at, template.fade_seconds
+        window.marks.extend(new_marks)
+        window.show_if_needed()
 
     def remove_links_of(self, card: object) -> None:
         """The card faded or closed: its links go at once."""
@@ -305,8 +370,12 @@ class AnnotationLayer(QObject):
         if any_marks:
             self._timer.start(FRAME_INTERVAL_MS)
 
+    @staticmethod
+    def _window_key(screen: QScreen) -> str:
+        return f"{screen.name()}|{screen.geometry().getRect()}"
+
     def _window_for(self, screen: QScreen) -> _ScreenLayerWindow:
-        key = f"{screen.name()}|{screen.geometry().getRect()}"
+        key = self._window_key(screen)
         window = self._windows.get(key)
         if window is None:
             window = _ScreenLayerWindow(screen)

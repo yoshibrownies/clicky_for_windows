@@ -118,8 +118,23 @@ TEXT_STYLES = {
 STEP_SKETCH_PREFIX = "path:"
 
 
-def parse_step_spec(spec: str) -> tuple[str, str, list[list[Point]] | None]:
-    """ "text|sub-line|sketch" -> (text, sub-line, sketch fitted to SKETCH_BOX at the origin or None). Never raises."""
+def _generic_step_marker() -> list[list[Point]]:
+    """Three small dots along a curve: what a step with no usable sketch draws, fitted to SKETCH_BOX."""
+    dots = []
+    for centre_x, centre_y in [(0.2, 0.3), (0.5, 0.62), (0.8, 0.3)]:
+        ring = [
+            (centre_x + 0.07 * math.cos(2 * math.pi * k / 10), centre_y + 0.07 * math.sin(2 * math.pi * k / 10))
+            for k in range(11)
+        ]
+        dots.append(ring)
+    return fit_subpaths(dots, (0.0, 0.0, *map(float, SKETCH_BOX)))
+
+
+GENERIC_STEP_MARKER_SUBPATHS: list[list[Point]] = _generic_step_marker()
+
+
+def parse_step_spec(spec: str) -> tuple[str, str, list[list[Point]]]:
+    """ "text|sub-line|sketch" -> (text, sub-line, sketch fitted to SKETCH_BOX; the generic marker if none is usable). Never raises."""
     parts = (spec.split("|") + ["", ""])[:3]
     text, sub, sketch_spec = (" ".join(part.split()) for part in parts)
     if sketch_spec.startswith(STEP_SKETCH_PREFIX):
@@ -127,7 +142,7 @@ def parse_step_spec(spec: str) -> tuple[str, str, list[list[Point]] | None]:
     else:
         raw = icon_subpaths(sketch_spec.lower()) if sketch_spec else None
     sketch = fit_subpaths(raw, (0.0, 0.0, *map(float, SKETCH_BOX))) if raw else None
-    return text, sub, sketch or None
+    return text, sub, sketch or GENERIC_STEP_MARKER_SUBPATHS
 
 
 def step_text_width(card_width: int, has_sketch: bool) -> int:

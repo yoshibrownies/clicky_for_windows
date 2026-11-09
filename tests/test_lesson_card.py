@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication
 from clicky.icons import ICON_NAMES
 from clicky.lesson_card import (
     DEFAULT_TITLE,
+    GENERIC_STEP_MARKER_SUBPATHS,
     LINK_BOX_SECONDS,
     LINK_DRAW_SECONDS,
     RING_DRAW_SECONDS,
@@ -442,10 +443,23 @@ def test_step_with_sub_line_is_taller_and_bad_sketch_is_dropped(qt_app):
     card = make_card(max_height=600)
     try:
         card.add_step("A|has a sub line|")
-        card.add_step("B||not_an_icon")
+        card.add_step("B||flibbertigibbet")
         card.add_step("C||path:M 0 0 L")
         assert card._blocks[0].height > card._blocks[1].height
-        assert card._blocks[1].sketch is None and card._blocks[2].sketch is None
+        assert card._blocks[1].sketch == GENERIC_STEP_MARKER_SUBPATHS
+        assert card._blocks[2].sketch == GENERIC_STEP_MARKER_SUBPATHS
+    finally:
+        card.close()
+
+
+def test_step_without_a_usable_sketch_gets_the_generic_marker(qt_app):
+    card = make_card()
+    try:
+        card.add_step("A||flibbertigibbet")
+        card.add_step("B||")
+        assert card._blocks[0].sketch == GENERIC_STEP_MARKER_SUBPATHS
+        assert card._blocks[1].sketch == GENERIC_STEP_MARKER_SUBPATHS
+        assert len(GENERIC_STEP_MARKER_SUBPATHS) == 3
     finally:
         card.close()
 

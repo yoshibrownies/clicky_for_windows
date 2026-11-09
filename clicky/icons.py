@@ -8,8 +8,11 @@ made of several short path pieces.
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from functools import cache
+from pathlib import Path
 
 from clicky.paths import Subpaths, parse_path_data
 
@@ -86,11 +89,81 @@ _ICON_PIECES: dict[str, tuple[str, ...]] = {
 ICON_NAMES: tuple[str, ...] = tuple(_ICON_PIECES)
 
 
-def icon_subpaths(name) -> Subpaths | None:
-    """The icon's normalised outline (bottom centre at 0, 0; longer side 1), or None for an unknown name."""
-    if not isinstance(name, str) or name not in _ICON_PIECES:
+LIBRARY_PATH = Path(__file__).parent / "icon_library.json"
+LIBRARY_ICON_COUNT = 2171  # Lucide icons in icon_library.json (checked by a test)
+LIBRARY_VIEWBOX = 24.0
+MAX_ICON_WORDS = 3
+_WORDS_PATTERN = re.compile(r"[a-z0-9]+")
+
+
+@cache
+def _library() -> dict[str, dict]:
+    """The converted Lucide library, read once on first use; an unreadable file means no library icons."""
+    try:
+        icons = json.loads(LIBRARY_PATH.read_text(encoding="utf-8")).get("icons", {})
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return icons if isinstance(icons, dict) else {}
+
+
+def _word_forms(word: str) -> frozenset[str]:
+    return frozenset({word, word[:-1]} if len(word) > 3 and word.endswith("s") else {word})
+
+
+def find_icon(words) -> str | None:
+    """The library icon that best matches 1-3 words, or None. Deterministic: an exact name beats a name holding all
+    the words, which beats name-or-tags holding all of them, which beats any word matching
+    (rarer words count more); ties go to the shorter name."""
+    if not isinstance(words, str):
         return None
-    return _build_icon(name)
+    tokens = _WORDS_PATTERN.findall(words.lower())[:MAX_ICON_WORDS]
+    if not tokens:
+        return None
+    wanted = [_word_forms(token) for token in tokens]
+    exact_name = "-".join(tokens)
+    matches = []  # (name, per-word in-name flags, per-word in-name-or-tags flags)
+    for name, entry in _library().items():
+        name_tokens = set(name.split("-"))
+        tag_tokens = {tag.lower() for tag in entry.get("tags", ())}
+        in_name = [bool(forms & name_tokens) for forms in wanted]
+        in_either = [in_name[i] or bool(forms & tag_tokens) for i, forms in enumerate(wanted)]
+        if any(in_either):
+            matches.append((name, in_name, in_either))
+    # A word few icons carry says more about what is meant than a common one ("heat" over "water").
+    rarity = [1 / max(1, sum(1 for _, _, either in matches if either[i])) for i in range(len(wanted))]
+    best: tuple | None = None
+    for name, in_name, in_either in matches:
+        if name == exact_name:
+            tier = 4
+        elif all(in_name):
+            tier = 3
+        elif all(in_either):
+            tier = 2
+        else:
+            tier = 1
+        weight = sum(rarity[i] for i, hit in enumerate(in_either) if hit)
+        score = (tier, weight, sum(in_name), -len(name), [-ord(c) for c in name])
+        if best is None or score > best[0]:
+            best = (score, name)
+    return best[1] if best else None
+
+
+def icon_subpaths(name) -> Subpaths | None:
+    """The icon's normalised outline (bottom centre at 0, 0; longer side 1; y up), or None when nothing matches.
+    Accepts the hand-made figure names first, then any 1-3 words that find a library icon."""
+    if not isinstance(name, str):
+        return None
+    if name in _ICON_PIECES:
+        return _build_icon(name)
+    library_name = find_icon(name)
+    return _build_library_icon(library_name) if library_name else None
+
+
+@cache
+def _build_library_icon(name: str) -> Subpaths | None:
+    parsed = parse_path_data(_library()[name].get("d", ""))
+    # Lucide is drawn y down in a 24 x 24 box; flip to y up, then normalise exactly like the hand-made figures.
+    return _normalise([[(x, LIBRARY_VIEWBOX - y) for x, y in points] for points in parsed]) if parsed else None
 
 
 @cache
@@ -100,6 +173,10 @@ def _build_icon(name: str) -> Subpaths | None:
         parsed = parse_path_data(piece)
         if parsed:
             subpaths.extend(parsed)
+    return _normalise(subpaths)
+
+
+def _normalise(subpaths: Subpaths) -> Subpaths | None:
     if not subpaths:
         return None
     # Normalise to what the drawing really covers, so every figure stands exactly on its anchor (bottom centre)

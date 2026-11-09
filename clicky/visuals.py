@@ -126,7 +126,7 @@ def visible_text(partial_text: str) -> str:
 
 
 SCREEN_SUFFIX_PATTERN = re.compile(r"^screen(\d+)$")
-SKETCH_ICON_PATTERN = re.compile(r"^[a-z_]{1,24}$")
+SKETCH_ICON_PATTERN = re.compile(r"^[a-z][a-z \-]{0,30}$")  # 1-3 words; icons.find_icon picks the picture
 WIDE_SUFFIX_PATTERN = re.compile(r"\s*\|\s*wide\s*$", re.IGNORECASE)
 
 

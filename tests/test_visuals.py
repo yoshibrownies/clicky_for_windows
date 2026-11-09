@@ -336,3 +336,13 @@ def test_links_do_not_use_up_marks():
 def test_heard_part_keeps_reached_new_tags():
     text = "one [STEP:a] two [RING:a] three [LINK:a:1,1,40,40] four [CARD:b] five six seven eight"
     assert "[CARD:b]" in heard_part(text, 0.75) and "[STEP:a]" in heard_part(text, 0.75)
+
+
+def test_step_sketch_accepts_words():
+    assert parse_visual_reply("[STEP:Grind beans||coffee beans]").events[0].text == "Grind beans||coffee beans"
+    assert parse_visual_reply("[STEP:Grind||Coffee Beans]").events[0].text == "Grind||"
+    assert (
+        parse_visual_reply("[STEP:Grind||a b c d e f g h i j k l m n o p q r s t u v w x y z]")
+        .events[0]
+        .text.endswith("||")
+    )

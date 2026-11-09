@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from PySide6.QtCore import QPoint, QRect, QSize
 from PySide6.QtGui import QGuiApplication
 
@@ -136,6 +138,7 @@ def test_reused_visible_spare_gets_spot_and_width(qt_app):
     spare = stack.cards()[1]
     assert spare.isVisible()  # still up from the last reply
     first = stack.cards()[0]
+    stack.set_title("t")  # a reply's first [CARD] would name the first card instead
     stack.open_card("again", wide=True)
     assert spare.card_width == 680 and spare.title == "again"
     spare.add_note("fresh")
@@ -160,3 +163,129 @@ def test_third_card_never_lands_on_the_first(qt_app, monkeypatch):
     third = stack.cards()[2]
     assert not third.geometry().intersects(first.geometry())
     assert not third.geometry().intersects(second.geometry())
+
+
+def _block_end(block) -> float:
+    return block.starts_at + block.reveal_seconds
+
+
+def test_a_new_card_waits_for_the_previous_cards_writing(qt_app):
+    stack = make_stack()
+    stack.set_title("t")
+    for i in range(4):
+        stack.add_note(f"a fairly long note that takes a while to type out number {i}")
+    stack.open_card("second")
+    stack.add_note("second card note")
+    first, second = stack.cards()
+    assert first.queue_end() == _block_end(first._blocks[-1])
+    assert second._blocks[0].starts_at >= first.queue_end() - 1e-6
+
+
+def test_a_ring_on_an_earlier_card_joins_the_queue_both_ways(qt_app):
+    stack = make_stack()
+    stack.add_step("Mix dough||")
+    stack.open_card("second")
+    stack.add_note("a note on the second card that types for a little while")
+    stack.ring("Mix dough")
+    stack.add_note("after the ring")
+    first, second = stack.cards()
+    ring = first._blocks[-1]
+    assert ring.kind == "ring" and ring.starts_at >= _block_end(second._blocks[0]) - 1e-6
+    assert second._blocks[-1].starts_at >= _block_end(ring) - 1e-6
+
+
+def test_the_buddy_follows_one_card_at_a_time(qt_app):
+    import time
+
+    from PySide6.QtWidgets import QApplication
+
+    stack = make_stack()
+    owners = []
+    try:
+        stack.set_title("t")
+        for i in range(4):
+            stack.add_note(f"a fairly long note that takes a while to type out number {i}")
+        stack.open_card("second")
+        stack.add_note("second card note being typed after the first one")
+        first, second = stack.cards()
+        assert not first.geometry().intersects(second.geometry())
+
+        def owner(point) -> str:
+            return "0" if first.geometry().contains(point) else ("1" if second.geometry().contains(point) else "?")
+
+        stack.writing_point.connect(lambda point: owners.append(owner(point)))
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.005)
+        sequence = "".join(owners)
+        assert "0" in sequence and "1" in sequence
+        assert sequence.strip("?") == "0" * sequence.count("0") + "1" * sequence.count("1")
+    finally:
+        stack.close()
+
+
+def test_a_writing_card_silences_another_cards_animation(qt_app):
+    stack = make_stack()
+    seen = []
+    stack.writing_point.connect(seen.append)
+    stack.add_note("first")
+    stack.open_card("second")
+    stack.add_note("second card note being typed")
+    first, second = stack.cards()
+    writing = second._blocks[0].starts_at + 0.005
+    with patch("clicky.card_stack.time.monotonic", return_value=writing):
+        first.writing_point.emit(QPoint(1, 1))  # e.g. an animation still playing on the first card
+        assert seen == []
+        second.writing_point.emit(QPoint(2, 2))
+    assert seen == [QPoint(2, 2)]
+
+
+def test_the_first_card_tag_of_a_reply_names_the_first_card(qt_app):
+    stack = make_stack()
+    stack.open_card("only card", wide=True)
+    stack.add_note("hello")
+    cards = stack.cards()
+    assert len(cards) == 1 and cards[0].title == "only card" and cards[0].card_width == 680
+
+
+def test_title_then_card_still_opens_a_second_card(qt_app):
+    stack = make_stack()
+    stack.set_title("a")
+    stack.open_card("b")
+    stack.add_note("on b")
+    cards = stack.cards()
+    assert [c.title for c in cards] == ["a", "b"] and cards[1].content_blocks() == [("note", "on b")]
+
+
+def test_each_reply_starts_by_naming_the_first_card_again(qt_app):
+    stack = make_stack()
+    stack.add_note("old")
+    stack.clear()
+    stack.start_reply()
+    stack.open_card("fresh")
+    assert len(stack.cards()) == 1 and stack.cards()[0].title == "fresh"
+
+
+def test_title_and_width_survive_a_question_asked_while_the_card_is_up(qt_app):
+    import time
+
+    from PySide6.QtWidgets import QApplication
+
+    stack = CardStack()  # real cards: clear() fades only a visible card
+    try:
+        stack.set_title("old")
+        stack.add_note("old note")
+        for _ in range(5):
+            QApplication.processEvents()
+        stack.forget_marks()
+        stack.clear()
+        stack.start_reply()
+        time.sleep(0.25)  # past the start of the 0.2 s clear fade, before a tick resets the card
+        stack.set_title("new topic", True)
+        stack.add_note("fresh")
+        card = stack.cards()[0]
+        assert card.title == "new topic" and card.card_width == 680
+        assert card.content_blocks() == [("note", "fresh")]
+    finally:
+        stack.close()

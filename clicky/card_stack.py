@@ -53,6 +53,7 @@ class CardStack(QObject):
         self._enabled = True
         self._marks: list[tuple[QRect, float]] = []  # live avoid rects (global) with their expiry
         self._opening = False
+        self._first_named = False  # this reply has titled or written on the first card
 
     def cards(self) -> list[LessonCard]:
         return list(self._cards)
@@ -70,13 +71,33 @@ class CardStack(QObject):
         card = self._factory(wide)
         card.set_enabled(self._enabled)
         self._replay_marks(card)
-        card.writing_point.connect(self.writing_point)
+        card.writing_point.connect(lambda point, card=card: self._forward_pen(card, point))
         card.appeared.connect(self.appeared)
         card.moved.connect(self.moved)
         card.closed.connect(self.closed)
         card.link_started.connect(self.link_started)
         card.faded.connect(lambda card=card: self._on_card_faded(card))
         self._cards.append(card)
+        return card
+
+    def _in_use_cards(self) -> list[LessonCard]:
+        return self._cards[: self._in_use]
+
+    def _forward_pen(self, card: LessonCard, point: QPoint) -> None:
+        """One pen for the buddy: a card that isn't writing (an animation playing on) yields to one that is."""
+        now = time.monotonic()
+        if not card.is_writing(now) and any(
+            other.is_writing(now) for other in self._in_use_cards() if other is not card
+        ):
+            return
+        self.writing_point.emit(point)
+
+    def _join_queue(self, card: LessonCard) -> LessonCard:
+        """The cards share one write queue: `card`'s next block waits for every other card's writing."""
+        if self._in_use == 1:
+            self._first_named = True  # content on the first card: a [CARD] after it opens a second one
+        others = [other.queue_end() for other in self._in_use_cards() if other is not card]
+        card.hold_until(max(others, default=0.0))
         return card
 
     def _on_card_faded(self, card: LessonCard) -> None:
@@ -97,6 +118,7 @@ class CardStack(QObject):
             self._make_card(wide)
         card = self._current()
         if self._in_use == 1:
+            self._first_named = True
             card.set_wide(wide)
         card.set_title(text)
 
@@ -112,6 +134,9 @@ class CardStack(QObject):
             card.avoid(rect, None if math.isinf(expires) else expires - now)
 
     def open_card(self, title: str, wide: bool = False) -> None:
+        if not self._first_named and self._in_use == 1:
+            self.set_title(title, wide)  # a reply's first [CARD] names the first card, like [TITLE]
+            return
         if self._in_use >= MAX_CARDS:
             return
         previous = self._current()
@@ -142,22 +167,22 @@ class CardStack(QObject):
         card.set_title(title)
 
     def add_heading(self, text: str) -> None:
-        self._current().add_heading(text)
+        self._join_queue(self._current()).add_heading(text)
 
     def add_note(self, text: str) -> None:
-        self._current().add_note(text)
+        self._join_queue(self._current()).add_note(text)
 
     def add_formula(self, text: str) -> None:
-        self._current().add_formula(text)
+        self._join_queue(self._current()).add_formula(text)
 
     def add_step(self, spec: str) -> None:
-        self._current().add_step(spec)
+        self._join_queue(self._current()).add_step(spec)
 
     def set_diagram(self, spec: str) -> None:
-        self._current().set_diagram(spec)
+        self._join_queue(self._current()).set_diagram(spec)
 
     def play_animation(self, scene) -> None:
-        self._current().play_animation(scene)
+        self._join_queue(self._current()).play_animation(scene)
 
     def highlight(self, label: str) -> None:
         self._current().highlight(label)
@@ -169,10 +194,10 @@ class CardStack(QObject):
         return self._current()
 
     def ring(self, item: str) -> None:
-        self._card_with(item).ring(item)
+        self._join_queue(self._card_with(item)).ring(item)
 
     def link(self, item: str, box: tuple[int, int, int, int]) -> None:
-        self._card_with(item).link(item, box)
+        self._join_queue(self._card_with(item)).link(item, box)
 
     def anchor_for(self, card: LessonCard, item: str, toward: tuple[int, int, int, int]) -> QPoint:
         return card.anchor_for(item, toward)
@@ -182,11 +207,13 @@ class CardStack(QObject):
             card.finish()
 
     def clear(self) -> None:
+        self._first_named = False
         for card in self._cards:
             card.clear()
 
     def start_reply(self) -> None:
         self._in_use = 1
+        self._first_named = False
         for card in self._cards:
             card.start_reply()
         if self._cards:

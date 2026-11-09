@@ -234,6 +234,7 @@ class LessonCard(QWidget):
         self._highlight: tuple[str, float, _Block] | None = None
         self._measure_painter: ScenePainter | None = None  # finds scene objects in blocks not painted yet
         self._stroke_seed = 0
+        self._hold_until = 0.0  # no block starts before this (another card's writing comes first)
         self._wide = wide
         self.resize(self.card_width + 2 * SHADOW, self._content_height())
         self._timer = QTimer(self)
@@ -257,6 +258,7 @@ class LessonCard(QWidget):
 
     def set_wide(self, wide: bool) -> None:
         """Wide (680) or normal (420) card; only before the first block, ignored afterwards."""
+        self._reset_if_fading()
         if self._blocks or wide == self._wide:
             return
         self._wide = wide
@@ -288,8 +290,14 @@ class LessonCard(QWidget):
         if not enabled:
             self.clear()
 
+    def _reset_if_fading(self) -> None:
+        """A clear's fade is already under way: the old card goes now, so a new title or width isn't lost with it."""
+        if self._fade_at is not None and self._fade_at <= time.monotonic():
+            self._reset()
+
     def set_title(self, text: str) -> None:
         if self._accepting and text.strip():
+            self._reset_if_fading()
             self._title = " ".join(text.split())
             self.update()
 
@@ -650,16 +658,32 @@ class LessonCard(QWidget):
         self._append(_Block(kind, text, self._next_start(), reveal, len(lines) * line_height + 4, lines))
 
     def _next_start(self) -> float:
-        now = time.monotonic()
-        if not self._blocks:
-            return now
-        last = self._blocks[-1]
-        return max(now, last.starts_at + last.reveal_seconds)
+        return max(time.monotonic(), self.queue_end())
+
+    def hold_until(self, moment: float) -> None:
+        """The next block starts no earlier than `moment` (monotonic): the stack joins its cards' write queues."""
+        self._hold_until = moment
+
+    def queue_end(self) -> float:
+        """When everything queued on this card has been written (monotonic); 0 while it is fading out."""
+        if self._fade_at is not None and self._fade_at <= time.monotonic():
+            return 0.0
+        end = self._hold_until
+        if self._blocks:
+            last = self._blocks[-1]
+            end = max(end, last.starts_at + last.reveal_seconds)
+        return end
+
+    def is_writing(self, now: float) -> bool:
+        """A block is being written right now (not just an animation playing on after its reveal)."""
+        return any(block.starts_at <= now < block.starts_at + block.reveal_seconds for block in self._blocks)
 
     def _append(self, block: _Block) -> None:
         if self._fade_at is not None and self._fade_at <= time.monotonic():
+            hold = self._hold_until
             self._reset()  # a fade was already running: start a fresh card rather than resurrect the old one
-            block.starts_at = time.monotonic()
+            self._hold_until = hold
+            block.starts_at = max(time.monotonic(), hold)
         self._blocks.append(block)
         self._fade_at = None
         self._user_scroll = 0.0
@@ -756,6 +780,7 @@ class LessonCard(QWidget):
         self.unsetCursor()
         self._highlight = None
         self._stroke_seed = 0
+        self._hold_until = 0.0
         self._title = DEFAULT_TITLE
         self._fade_at = None
         self._last_writing_point = None

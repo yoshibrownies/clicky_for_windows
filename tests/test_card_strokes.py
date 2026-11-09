@@ -57,3 +57,23 @@ def test_annotations_reexports_still_work():
     from clicky.annotations import partial_polyline as old
 
     assert old is partial_polyline and ellipse_points((0, 0, 10, 10), seed=1) == ring_points((0, 0, 10, 10), seed=1)
+
+
+def test_match_item_never_raises_on_odd_step_numbers():
+    items = [("step", "Mix dough"), ("step", "Bake")]
+    assert match_item("step ²", items) is None
+    assert match_item("step " + "9" * 5000, items) is None
+    assert match_item("step 0", items) is None
+
+
+def test_match_item_exact_beats_newer_prefix():
+    items = [("note", "chill"), ("note", "chill overnight")]
+    assert match_item("chill", items) == 0
+
+
+def test_geometry_never_raises_on_degenerate_input():
+    inside = link_points((350, 100), (300, 80, 400, 120), seed=1)
+    assert len(inside) >= 2
+    assert fit_subpaths([], (0, 0, 10, 10)) == []
+    assert len(fit_subpaths([[(3, 3)]], (0, 0, 10, 10))[0]) == 1
+    assert len(rounded_box_points((50, 50, 50, 50), seed=1)) > 2

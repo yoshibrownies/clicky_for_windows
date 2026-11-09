@@ -156,7 +156,7 @@ def match_item(name: str, items: list[tuple[str, str]]) -> int | None:
     if not wanted:
         return None
     parts = wanted.split()
-    if len(parts) == 2 and parts[0] == "step" and parts[1].isdigit():
+    if len(parts) == 2 and parts[0] == "step" and parts[1].isascii() and parts[1].isdecimal() and len(parts[1]) <= 3:
         step_indexes = [index for index, (kind, _) in enumerate(items) if kind == "step"]
         number = int(parts[1])
         return step_indexes[number - 1] if 1 <= number <= len(step_indexes) else None

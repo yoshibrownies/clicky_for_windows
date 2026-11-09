@@ -3,6 +3,7 @@ import time
 from unittest.mock import patch
 
 import pytest
+from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication
 
 from clicky.icons import ICON_NAMES
@@ -16,6 +17,7 @@ from clicky.lesson_card import (
     LinkRequest,
 )
 from clicky.scene import parse_scene
+from clicky.scene_painter import ScenePainter
 
 
 def pump(seconds: float) -> None:
@@ -591,5 +593,43 @@ def test_pen_follows_link_tip_off_the_card(qt_app):
         assert tip.x() > card.geometry().right()
         boxing = card.mapToGlobal(card._pen_position(link.starts_at + LINK_DRAW_SECONDS + 0.2).toPoint())
         assert 1480 <= boxing.x() <= 1620 and 280 <= boxing.y() <= 400
+    finally:
+        card.close()
+
+
+def test_link_keeps_the_item_it_meant_when_its_turn_came(qt_app):
+    card = make_card(max_height=600)
+    box = (1500, 300, 1600, 380)
+    try:
+        card.add_step("Mix dough||")
+        card.move(0, 0)
+        card.link("Mix", box)
+        link = card._blocks[-1]
+        with patch("clicky.lesson_card.time.monotonic", return_value=link.starts_at + 0.01):
+            card._tick()  # the link's turn: "Mix" means the step
+            before = card.anchor_for("Mix", box)
+            card.add_note("Mix well")  # would win the newest-match now
+            after = card.anchor_for("Mix", box)
+            step_middle = card._target_rect(card._blocks[0], "", link.starts_at + 0.01).center().y()
+        assert after == before and after.y() == round(card.mapToGlobal(QPoint(0, 0)).y() + step_middle)
+    finally:
+        card.close()
+
+
+def test_a_scene_that_fails_to_paint_never_breaks_rings(qt_app, monkeypatch):
+    def broken_paint(*_args, **_kwargs):
+        raise RuntimeError("bad scene")
+
+    monkeypatch.setattr(ScenePainter, "paint", broken_paint)
+    card = make_card(max_height=600)
+    try:
+        card.play_animation(tiny_scene())
+        card.ring("ball")
+        ring = card._blocks[-1]
+        with patch("clicky.lesson_card.time.monotonic", return_value=ring.starts_at + 0.2):
+            card.grab()
+            card._tick()
+            assert card.resolved_rings(ring.starts_at + 0.2) == []
+        assert card._blocks[0].label_rects == {}
     finally:
         card.close()

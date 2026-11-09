@@ -156,8 +156,8 @@ class _Block:
     typing_seconds: float = 0.0  # a step types its text and sub-line first, then draws its sketch
     seed: int = 0  # rings and links: keeps each hand-drawn stroke's wobble the same from frame to frame
     box: tuple[int, int, int, int] | None = None  # a link's target on screen (global logical px)
-    ring_target: tuple[_Block, str] | None = None  # (block, scene label or "") a ring resolved to when it started
-    ring_resolved: bool = False
+    target: tuple[_Block, str] | None = None  # rings and links: (block, scene label or "") named, fixed at their turn
+    target_resolved: bool = False
     link_emitted: bool = False
     label_rects: dict[str, QRectF] | None = None  # animation: object bounds relative to the block's top
 
@@ -377,23 +377,35 @@ class LessonCard(QWidget):
     def _measure_labels(self, block: _Block, now: float) -> None:
         """Paint an animation off screen to learn where its objects are (it hasn't been painted yet)."""
         assert block.scene is not None
+        block.label_rects = {}  # if measuring fails, it isn't tried again every frame
         self._measure_painter = self._measure_painter or ScenePainter()
         area = self._animation_area(0.0)
         image = QImage(max(1, math.ceil(area.right())), max(1, math.ceil(area.bottom())), QImage.Format.Format_ARGB32)
         painter = QPainter(image)
-        scene_time = max(0.0, min(block.scene.duration, now - block.starts_at))
-        self._measure_painter.paint(painter, area, block.scene, scene_time)
-        painter.end()
-        block.label_rects = dict(self._measure_painter.label_rects)
+        try:
+            scene_time = max(0.0, min(block.scene.duration, now - block.starts_at))
+            self._measure_painter.paint(painter, area, block.scene, scene_time)
+            block.label_rects = dict(self._measure_painter.label_rects)
+        except Exception:  # a bad scene must never take the card down
+            logger.exception("Measuring an animation's objects failed")
+        finally:
+            painter.end()
 
     def anchor_for(self, item: str, toward: tuple[int, int, int, int]) -> QPoint:
         """Global point a link leaves from: the item's row edge facing `toward`, at the item's middle; the card's
         nearest edge when the item doesn't resolve or is scrolled out of view."""
+        now = time.monotonic()
+        wanted = " ".join(item.split())
+        started = [b for b in self._blocks if b.kind == "link" and b.text == wanted and b.starts_at <= now]
+        # A link that has had its turn keeps the item it meant then, even if a newer note matches the name better.
+        target = self._stroke_target(started[-1]) if started else self._resolve(item)
+        return self._anchor_at(target, toward, now)
+
+    def _anchor_at(self, target: tuple[_Block, str] | None, toward: tuple[int, int, int, int], now: float) -> QPoint:
         local_paper = self._paper_rect()
         origin = self.mapToGlobal(QPoint(0, 0))
         paper = local_paper.translated(origin.x(), origin.y())
-        target = self._resolve(item)
-        rect = None if target is None else self._target_rect(*target, time.monotonic())
+        rect = None if target is None else self._target_rect(*target, now)
         if rect is None or not local_paper.top() + TITLE_BAR_HEIGHT <= rect.center().y() <= local_paper.bottom():
             x, y = nearest_edge_anchor((paper.left(), paper.top(), paper.right(), paper.bottom()), toward)
             return QPoint(round(x), round(y))
@@ -410,17 +422,32 @@ class LessonCard(QWidget):
         for block in self._blocks:
             if block.kind != "ring" or now < block.starts_at:
                 continue
-            if not block.ring_resolved:  # what the name means is fixed when the ring's turn comes
-                block.ring_target, block.ring_resolved = self._resolve(block.text), True
-            rect = None if block.ring_target is None else self._target_rect(*block.ring_target, now)
+            target = self._stroke_target(block)
+            rect = None if target is None else self._target_rect(*target, now)
             if rect is not None:
                 found.append((block, rect))
         return found
+
+    def _stroke_target(self, block: _Block) -> tuple[_Block, str] | None:
+        """What a ring or link names, resolved once when its turn comes (None: names nothing)."""
+        if not block.target_resolved:
+            block.target, block.target_resolved = self._resolve(block.text), True
+        return block.target
 
     @staticmethod
     def _ring_stroke(block: _Block, rect: QRectF, now: float) -> list[Point]:
         box = (rect.left(), rect.top(), rect.right(), rect.bottom())
         return partial_polyline(ring_points(box, block.seed), ease_in_out(block.progress(now)))
+
+    def _stroke_pen(self, block: _Block, now: float) -> QPointF | None:
+        try:
+            if block.kind == "link":
+                return self._link_tip(block, now)
+            rect = next((rect for ring, rect in self._ring_rects(now) if ring is block), None)
+            return None if rect is None else QPointF(*self._ring_stroke(block, rect, now)[-1])
+        except Exception:  # never let a stroke stop the card's clock
+            logger.exception("Following a %s failed", block.kind)
+            return None
 
     def _link_tip(self, block: _Block, now: float) -> QPointF | None:
         """The pen during a link: along the line off the card, then around the target box (local coordinates)."""
@@ -428,7 +455,7 @@ class LessonCard(QWidget):
         box = (float(block.box[0]), float(block.box[1]), float(block.box[2]), float(block.box[3]))
         elapsed = now - block.starts_at
         if elapsed < LINK_DRAW_SECONDS:
-            anchor = self.anchor_for(block.text, block.box)
+            anchor = self._anchor_at(self._stroke_target(block), block.box, now)
             points = link_points((anchor.x(), anchor.y()), box, block.seed)
             drawn = partial_polyline(points, ease_in_out(elapsed / LINK_DRAW_SECONDS))
         else:
@@ -734,6 +761,7 @@ class LessonCard(QWidget):
         for block in self._blocks:
             if block.kind == "link" and not block.link_emitted and now >= block.starts_at and block.box is not None:
                 block.link_emitted = True
+                self._stroke_target(block)  # fixed now: a note written later can't move the line's start
                 self.link_started.emit(LinkRequest(self, block.text, block.box, block.seed, block.starts_at))
         moving = any(block.is_moving(now) for block in self._blocks) or self._highlight_active(now)
         fading = self._fade_at is not None and now >= self._fade_at
@@ -797,14 +825,11 @@ class LessonCard(QWidget):
         for block, top in reversed(started):
             if block.progress(now) >= 1.0:
                 continue
-            if block.kind == "link":
-                return self._link_tip(block, now)
-            if block.kind == "ring":
-                rect = next((rect for ring, rect in self._ring_rects(now) if ring is block), None)
-                if rect is None:
-                    continue  # names nothing: nothing to trace
-                x, y = self._ring_stroke(block, rect, now)[-1]
-                return QPointF(x, y)
+            if block.kind in ("ring", "link"):
+                tip = self._stroke_pen(block, now)
+                if tip is None:
+                    continue  # names nothing (or failed): nothing to trace
+                return tip
             if block.kind == "step":
                 return self._step_pen(block, top, now)
             if block.kind in TEXT_STYLES:
@@ -985,10 +1010,13 @@ class LessonCard(QWidget):
             QPen(GREEN, RING_WIDTH, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         )
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for block, rect in self._ring_rects(now):
-            points = self._ring_stroke(block, rect, now)
-            if len(points) > 1:
-                painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
+        try:
+            for block, rect in self._ring_rects(now):
+                points = self._ring_stroke(block, rect, now)
+                if len(points) > 1:
+                    painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
+        except Exception:  # one bad ring must never take the card down
+            logger.exception("Painting rings failed")
 
     def _paint_close_button(self, painter: QPainter) -> None:
         button = self.close_button_rect()

@@ -3,7 +3,7 @@ import time
 from unittest.mock import patch
 
 import pytest
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, QPointF
 from PySide6.QtWidgets import QApplication
 
 from clicky.icons import ICON_NAMES
@@ -631,5 +631,83 @@ def test_a_scene_that_fails_to_paint_never_breaks_rings(qt_app, monkeypatch):
             card._tick()
             assert card.resolved_rings(ring.starts_at + 0.2) == []
         assert card._blocks[0].label_rects == {}
+    finally:
+        card.close()
+
+
+def test_link_box_pen_eases_like_the_drawn_box(qt_app):
+    from clicky.animation import ease_in_out
+    from clicky.card_strokes import partial_polyline, rounded_box_points
+
+    card = make_card(max_height=600)
+    try:
+        card.add_step("A||")
+        card.move(0, 0)
+        box = (1500, 300, 1600, 380)
+        card.link("A", box)
+        link = card._blocks[-1]
+        tip = card._link_tip(link, link.starts_at + LINK_DRAW_SECONDS + LINK_BOX_SECONDS * 0.2)
+        x, y = partial_polyline(rounded_box_points(tuple(map(float, box)), link.seed), ease_in_out(0.2))[-1]
+        assert tip == QPointF(card.mapFromGlobal(QPoint(round(x), round(y))))
+    finally:
+        card.close()
+
+
+def test_card_says_when_its_content_scrolls(qt_app):
+    card = make_card(max_height=200)
+    seen = []
+    card.scrolled.connect(lambda: seen.append(True))
+    try:
+        card.add_note("first")
+        card._tick()
+        assert seen == []  # nothing scrolled yet
+        for i in range(8):
+            card.add_note(f"note number {i} that fills the little card")
+        pump(0.6)
+        assert seen  # auto-scroll as the content grew
+        count = len(seen)
+        card._tick()
+        assert len(seen) == count  # no change, no signal
+    finally:
+        card.close()
+
+
+def test_an_unfinished_ring_beats_a_highlight_for_the_pen(qt_app):
+    from PySide6.QtCore import QRectF
+
+    card = make_card(max_height=600)
+    try:
+        card.play_animation(tiny_scene(5.0))
+        card.add_step("Mix dough||")
+        card.ring("Mix dough")
+        ring = card._blocks[-1]
+        card.highlight("ball")
+        card._highlight = ("ball", ring.starts_at, card._blocks[0])
+        card._scene_painter.highlight_rect = QRectF(0, 0, 10, 10)
+        now = ring.starts_at + 0.3
+        assert card._pen_position(now) == card._stroke_pen(ring, now)
+        assert card._pen_position(ring.starts_at + RING_DRAW_SECONDS + 0.1) == QPointF(5, 5)  # ring done
+    finally:
+        card.close()
+
+
+def test_a_failing_stroke_is_logged_once(qt_app, monkeypatch, caplog):
+    card = make_card(max_height=600)
+    try:
+        card.add_step("A||")
+        card.ring("A")
+        ring = card._blocks[-1]
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("bad stroke")
+
+        monkeypatch.setattr(card, "_ring_stroke", broken)
+        with caplog.at_level("ERROR", logger="clicky.lesson_card"):
+            for offset in (0.1, 0.2, 0.3):
+                with patch("clicky.lesson_card.time.monotonic", return_value=ring.starts_at + offset):
+                    card._stroke_pen(ring, ring.starts_at + offset)
+                    card.grab()
+        failures = [r for r in caplog.records if r.exc_info]
+        assert len(failures) == 1  # once for the block, not every frame
     finally:
         card.close()

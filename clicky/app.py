@@ -139,6 +139,24 @@ def build_escape_handler(controller, clear_all, something_visible):
     return handle_escape
 
 
+def route_card_event(cards, event) -> None:
+    """Send a card tag (TITLE, CARD, STEP, RING, LINK) to the card stack; a link's target box is kept clear."""
+    wide = event.label == "wide"
+    if event.kind == "title":
+        cards.set_title(event.text, wide)
+    elif event.kind == "card":
+        cards.open_card(event.text, wide)
+    elif event.kind == "step":
+        cards.add_step(event.text)
+    elif event.kind == "ring":
+        cards.ring(event.text)
+    elif event.kind == "link":
+        cards.link(event.text, event.box)
+        if event.box is not None:
+            left, top, right, bottom = event.box
+            cards.avoid(QRect(QPoint(left, top), QPoint(right, bottom)).normalized())
+
+
 def chips_anchor(cards) -> QRect:
     """Where follow-up chips go: under the last lesson card, or where a card would sit when there isn't one."""
     geometry = cards.last_geometry()
@@ -243,20 +261,8 @@ def main() -> int:
         }[kind](text)
 
     def card_event(event) -> None:
-        wide = event.label == "wide"
-        if event.kind == "title":
-            cards.set_title(event.text, wide)
-        elif event.kind == "card":
-            cards.open_card(event.text, wide)
-        elif event.kind == "step":
-            cards.add_step(event.text)
-        elif event.kind == "ring":
-            cards.ring(event.text)
-        elif event.kind == "link":
-            cards.link(event.text, event.box)
-            if event.box is not None:
-                left, top, right, bottom = event.box
-                cards.avoid(QRect(QPoint(left, top), QPoint(right, bottom)).normalized())
+        route_card_event(cards, event)
+        if event.kind == "link":
             overlay.raise_()
 
     def add_mark(event) -> None:
@@ -347,6 +353,7 @@ def main() -> int:
 
     cards.link_started.connect(start_link)
     cards.moved.connect(annotation_layer.refresh_links)
+    cards.scrolled.connect(annotation_layer.refresh_links)  # a link's start follows its item as the card scrolls
     cards.moved.connect(chips_follow_card)
     cards.card_faded.connect(annotation_layer.remove_links_of)
     cards.closed.connect(overlay.release_guide)  # no card, no pen to follow

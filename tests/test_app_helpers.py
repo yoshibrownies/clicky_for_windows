@@ -100,3 +100,35 @@ def test_chips_sit_under_the_last_card(qt_app):
         assert chips_anchor(stack) == stack.cards()[1].geometry()
     finally:
         stack.close()
+
+
+def test_route_card_event_sends_each_card_tag_to_the_stack():
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QRect
+
+    from clicky.app import route_card_event
+
+    calls = []
+
+    class Cards:
+        def __getattr__(self, name):
+            return lambda *args: calls.append((name, *args))
+
+    def event(kind, text="", label="", box=None):
+        return SimpleNamespace(kind=kind, text=text, label=label, box=box)
+
+    cards = Cards()
+    route_card_event(cards, event("title", "Topic", "wide"))
+    route_card_event(cards, event("card", "Second"))
+    route_card_event(cards, event("step", "Mix||"))
+    route_card_event(cards, event("ring", "Mix"))
+    route_card_event(cards, event("link", "Mix", box=(10, 20, 110, 70)))
+    assert calls == [
+        ("set_title", "Topic", True),
+        ("open_card", "Second", False),
+        ("add_step", "Mix||"),
+        ("ring", "Mix"),
+        ("link", "Mix", (10, 20, 110, 70)),
+        ("avoid", QRect(10, 20, 101, 51)),
+    ]

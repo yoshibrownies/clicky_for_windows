@@ -249,3 +249,24 @@ def test_link_follows_the_anchor_onto_another_screen(qt_app, monkeypatch):
     layer.refresh_links()
     assert not new_window.marks
     layer.close_all()
+
+
+def test_a_link_starting_after_the_reply_still_fades(qt_app):
+    layer = AnnotationLayer(linger_seconds=4.0)
+    layer.add_mark(ScreenVisualEvent("underline", 0.0, box=(10, 10, 100, 30)))
+    layer.finish()
+    fade_at = layer.visible_windows()[0].marks[0].fade_at
+    layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, time.monotonic()), lambda: QPoint(0, 0))
+    links = [m for w in layer.visible_windows() for m in w.marks if m.link_id]
+    assert links and all(m.fade_at == fade_at for m in links)
+    layer.close_all()
+
+
+def test_a_link_after_a_clear_does_not_inherit_the_clear_fade(qt_app):
+    layer = AnnotationLayer(linger_seconds=4.0)
+    layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, time.monotonic()), lambda: QPoint(0, 0))
+    layer.clear()
+    layer.add_link(LinkRequest(None, "B", (500, 200, 600, 240), 2, time.monotonic()), lambda: QPoint(0, 0))
+    new = [m for w in layer.visible_windows() for m in w.marks if m.link_id == 2]
+    assert new and all(m.fade_at is None for m in new)
+    layer.close_all()

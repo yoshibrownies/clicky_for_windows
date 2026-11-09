@@ -289,3 +289,12 @@ def test_title_and_width_survive_a_question_asked_while_the_card_is_up(qt_app):
         assert card.content_blocks() == [("note", "fresh")]
     finally:
         stack.close()
+
+
+def test_stack_forwards_scrolling(qt_app):
+    stack = make_stack()
+    seen = []
+    stack.scrolled.connect(lambda: seen.append(True))
+    stack.add_note("a")
+    stack.cards()[0].scrolled.emit()
+    assert seen == [True]

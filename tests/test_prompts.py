@@ -216,3 +216,8 @@ def test_note_bullet_leaves_steps_to_step_and_link_bullet_gives_pixel_coordinate
     assert "steps" not in note
     assert "screenshot pixels" in link and ":screenn" in link
     assert "right after the sentence" in step
+
+
+def test_card_items_are_marked_with_highlight_or_ring_never_screen_marks():
+    rule = next(line for line in COMPANION_SYSTEM_PROMPT.splitlines() if "never use UNDERLINE, CIRCLE or POINT" in line)
+    assert "HIGHLIGHT" in rule and "[RING" in rule

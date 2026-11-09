@@ -41,6 +41,7 @@ class CardStack(QObject):
     faded = Signal()  # the last card is gone
     appeared = Signal()
     moved = Signal()
+    scrolled = Signal()  # some card's content scrolled (its links' anchors moved)
     closed = Signal()
     link_started = Signal(object)
     card_faded = Signal(object)  # one card is gone (carries it, so its links can be removed)
@@ -74,6 +75,7 @@ class CardStack(QObject):
         card.writing_point.connect(lambda point, card=card: self._forward_pen(card, point))
         card.appeared.connect(self.appeared)
         card.moved.connect(self.moved)
+        card.scrolled.connect(self.scrolled)
         card.closed.connect(self.closed)
         card.link_started.connect(self.link_started)
         card.faded.connect(lambda card=card: self._on_card_faded(card))

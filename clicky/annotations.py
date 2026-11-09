@@ -157,6 +157,7 @@ class AnnotationLayer(QObject):
         self._had_marks = False
         self._links: dict[int, tuple[LinkRequest, Callable[[], QPoint], dict[int, _ScreenLayerWindow]]] = {}
         self._link_count = 0
+        self._finish_fade: tuple[float, float] | None = None  # (fade_at, fade_seconds) of the reply's finish()
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._timer.setInterval(FRAME_INTERVAL_MS)
@@ -219,6 +220,7 @@ class AnnotationLayer(QObject):
         windows = self._link_windows(target_screen, start)
         for window in windows.values():
             self._add_link_marks(window, link_id, request, start)
+            self._fade_with_the_reply(window, link_id)
         self._links[link_id] = (request, anchor, windows)
         self._had_marks = True
         self._timer.start(FRAME_INTERVAL_MS)
@@ -332,6 +334,18 @@ class AnnotationLayer(QObject):
         window.marks.extend(new_marks)
         window.show_if_needed()
 
+    def _fade_with_the_reply(self, window: _ScreenLayerWindow, link_id: int) -> None:
+        """A link that starts after finish() fades with the reply's other marks (or lingers on its own if that fade
+        has already begun, so it is seen before it goes)."""
+        if self._finish_fade is None:
+            return
+        fade_at, fade_seconds = self._finish_fade
+        if fade_at <= time.monotonic():
+            fade_at = time.monotonic() + self._linger_seconds
+        for mark in window.marks:
+            if mark.link_id == link_id and mark.fade_at is None:
+                mark.fade_at, mark.fade_seconds = fade_at, fade_seconds
+
     def remove_links_of(self, card: object) -> None:
         """The card faded or closed: its links go at once."""
         gone = [link_id for link_id, (request, _, _) in self._links.items() if request.card is card]
@@ -346,10 +360,12 @@ class AnnotationLayer(QObject):
 
     def finish(self) -> None:
         """The reply is over: keep the marks a little longer, then fade them."""
-        self._schedule_fade(time.monotonic() + self._linger_seconds, self._fade_seconds)
+        self._finish_fade = (time.monotonic() + self._linger_seconds, self._fade_seconds)
+        self._schedule_fade(*self._finish_fade)
 
     def clear(self) -> None:
         """A new question: fade everything out quickly."""
+        self._finish_fade = None  # links of the next reply don't fade until it finishes
         self._schedule_fade(time.monotonic(), CLEAR_FADE_SECONDS)
 
     def close_all(self) -> None:

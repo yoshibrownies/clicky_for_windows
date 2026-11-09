@@ -159,6 +159,7 @@ class _Block:
     target: tuple[_Block, str] | None = None  # rings and links: (block, scene label or "") named, fixed at their turn
     target_resolved: bool = False
     link_emitted: bool = False
+    failure_logged: bool = False  # a ring or link that fails is logged once, not every frame
     label_rects: dict[str, QRectF] | None = None  # animation: object bounds relative to the block's top
 
     def progress(self, now: float) -> float:
@@ -181,6 +182,7 @@ class LessonCard(QWidget):
     moved = Signal()  # the card's window moved (dragged, or glided out of a mark's way)
     closed = Signal()  # closed with the x: stays away for the rest of this reply
     link_started = Signal(object)  # LinkRequest: a link block's turn came; the marks layer draws it
+    scrolled = Signal()  # the content scrolled (wheel, or following new writing): links re-read their anchors
 
     def __init__(
         self,
@@ -225,6 +227,7 @@ class LessonCard(QWidget):
         self._capture_exclusion_applied = False
         self._last_writing_emit = 0.0
         self._last_writing_point: tuple[int, int] | None = None
+        self._last_scroll_offset = 0.0
         self._fonts = {kind: self._make_font(kind, size, weight) for kind, (size, weight, _, _) in TEXT_STYLES.items()}
         self._metrics = {kind: QFontMetricsF(font) for kind, font in self._fonts.items()}
         self._title_font = ui_font(14, QFont.Weight.DemiBold)
@@ -455,8 +458,14 @@ class LessonCard(QWidget):
             rect = next((rect for ring, rect in self._ring_rects(now) if ring is block), None)
             return None if rect is None else QPointF(*self._ring_stroke(block, rect, now)[-1])
         except Exception:  # never let a stroke stop the card's clock
-            logger.exception("Following a %s failed", block.kind)
+            self._log_stroke_failure(block, "Following")
             return None
+
+    @staticmethod
+    def _log_stroke_failure(block: _Block, doing: str) -> None:
+        if not block.failure_logged:
+            block.failure_logged = True
+            logger.exception("%s a %s failed", doing, block.kind)
 
     def _link_tip(self, block: _Block, now: float) -> QPointF | None:
         """The pen during a link: along the line off the card, then around the target box (local coordinates)."""
@@ -469,7 +478,7 @@ class LessonCard(QWidget):
             drawn = partial_polyline(points, ease_in_out(elapsed / LINK_DRAW_SECONDS))
         else:
             progress = (elapsed - LINK_DRAW_SECONDS) / LINK_BOX_SECONDS
-            drawn = partial_polyline(rounded_box_points(box, block.seed), progress)
+            drawn = partial_polyline(rounded_box_points(box, block.seed), ease_in_out(min(1.0, progress)))
         if not drawn:
             return None
         return QPointF(self.mapFromGlobal(QPoint(round(drawn[-1][0]), round(drawn[-1][1]))))
@@ -784,6 +793,7 @@ class LessonCard(QWidget):
         self._title = DEFAULT_TITLE
         self._fade_at = None
         self._last_writing_point = None
+        self._last_scroll_offset = 0.0
         self._timer.stop()
         if self.isVisible():
             self.hide()
@@ -801,6 +811,7 @@ class LessonCard(QWidget):
                 block.link_emitted = True
                 self._stroke_target(block)  # fixed now: a note written later can't move the line's start
                 self.link_started.emit(LinkRequest(self, block.text, block.box, block.seed, block.starts_at))
+        self._note_scroll(now)
         moving = any(block.is_moving(now) for block in self._blocks) or self._highlight_active(now)
         fading = self._fade_at is not None and now >= self._fade_at
         if moving or fading:
@@ -813,6 +824,13 @@ class LessonCard(QWidget):
         else:
             self.update()
             self._timer.stop()
+
+    def _note_scroll(self, now: float) -> None:
+        """Say `scrolled` when the content's scroll offset has changed since last time (checked on ticks and wheel)."""
+        offset = self.scroll_offset(now)
+        if offset != self._last_scroll_offset:
+            self._last_scroll_offset = offset
+            self.scrolled.emit()
 
     def _emit_writing_point(self, now: float) -> None:
         if now - self._last_writing_emit < WRITING_POINT_INTERVAL_SECONDS:
@@ -858,16 +876,16 @@ class LessonCard(QWidget):
             for block, top in zip(self._blocks, self._block_tops(now), strict=False)
             if block.starts_at <= now and block.is_moving(now)
         ]
+        for block, _ in reversed(started):
+            if block.kind in ("ring", "link") and block.progress(now) < 1.0:
+                tip = self._stroke_pen(block, now)
+                if tip is not None:  # None: names nothing (or failed), nothing to trace
+                    return tip  # a stroke being drawn beats everything, even a HIGHLIGHT
         if self._highlight_active(now) and self._scene_painter.highlight_rect is not None:
             return self._scene_painter.highlight_rect.center()  # a ringed object beats the writing
         for block, top in reversed(started):
-            if block.progress(now) >= 1.0:
+            if block.progress(now) >= 1.0 or block.kind in ("ring", "link"):
                 continue
-            if block.kind in ("ring", "link"):
-                tip = self._stroke_pen(block, now)
-                if tip is None:
-                    continue  # names nothing (or failed): nothing to trace
-                return tip
             if block.kind == "step":
                 return self._step_pen(block, top, now)
             if block.kind in TEXT_STYLES:
@@ -982,6 +1000,7 @@ class LessonCard(QWidget):
         self._user_scroll = 0.0
         bottom = self.scroll_offset(now)  # how far down the newest line is
         self._user_scroll = max(0.0, min(bottom, previous_scroll + notches * WHEEL_PIXELS_PER_NOTCH))
+        self._note_scroll(now)
         self.update()
         event.accept()
 
@@ -1049,12 +1068,17 @@ class LessonCard(QWidget):
         )
         painter.setBrush(Qt.BrushStyle.NoBrush)
         try:
-            for block, rect in self._ring_rects(now):
+            rings = self._ring_rects(now)
+        except Exception:  # one bad ring must never take the card down
+            logger.exception("Finding rings failed")
+            return
+        for block, rect in rings:
+            try:
                 points = self._ring_stroke(block, rect, now)
                 if len(points) > 1:
                     painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
-        except Exception:  # one bad ring must never take the card down
-            logger.exception("Painting rings failed")
+            except Exception:
+                self._log_stroke_failure(block, "Painting")
 
     def _paint_close_button(self, painter: QPainter) -> None:
         button = self.close_button_rect()

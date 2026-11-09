@@ -203,6 +203,7 @@ class LessonCard(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
         self._user_position: QPoint | None = None  # where Yoshi last dropped the card (this session only)
+        self._placed_spot: QPoint | None = None  # a one-shot spot for the next docking (set by place_at)
         self._drag_offset: QPoint | None = None
         self._user_scroll = 0.0  # pixels scrolled back up with the wheel; 0 = follow the newest line
         self._close_hovered = False
@@ -674,8 +675,16 @@ class LessonCard(QWidget):
         self._timer.start(FRAME_INTERVAL_MS)
         self.update()
 
+    def place_at(self, spot: QPoint | None) -> None:
+        """Show the card at `spot` (global) the next time it comes up, instead of docking; None = dock as usual."""
+        self._placed_spot = None if spot is None else QPoint(spot)
+
     def _dock(self) -> None:
         self._glide.stop()
+        if self._placed_spot is not None:
+            spot, self._placed_spot = self._placed_spot, None
+            self.move(spot)
+            return
         if self._user_position is not None:
             spot = QRect(self._user_position, self.size())
             screen = QGuiApplication.screenAt(spot.center())

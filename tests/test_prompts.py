@@ -206,3 +206,13 @@ def test_node_map_example_scene_parses_and_its_ring_names_a_label():
         assert scene is not None and scene.frame(scene.duration / 2)
         rings = [e.text for e in reply.events if e.kind == "ring"]
         assert rings and all(f'"label": "{name}"' in ex for name in rings)
+
+
+def test_note_bullet_leaves_steps_to_step_and_link_bullet_gives_pixel_coordinates():
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    note = lowered[lowered.index("- [note:") : lowered.index("\n", lowered.index("- [note:"))]
+    link = lowered[lowered.index("- [link:") : lowered.index("\n", lowered.index("- [link:"))]
+    step = lowered[lowered.index("- [step:") : lowered.index("\n", lowered.index("- [step:"))]
+    assert "steps" not in note
+    assert "screenshot pixels" in link and ":screenn" in link
+    assert "right after the sentence" in step

@@ -52,3 +52,51 @@ def test_escape_stops_speech_and_clears_the_screen():
     visible["value"] = True
     handle_escape()
     assert calls == ["stop", "stop", "clear"]
+
+
+def test_clear_all_clears_every_card_and_link(qt_app):
+    from PySide6.QtTest import QTest
+
+    from clicky.annotations import AnnotationLayer
+    from clicky.app import build_clear_controls
+    from clicky.card_stack import CardStack
+
+    class Quiet:
+        def cancel(self):
+            pass
+
+        dismiss_bubble = hide_options = release_guide = cancel
+
+        def isVisible(self):  # noqa: N802 (mirrors Qt)
+            return False
+
+        has_bubble = False
+
+    stack = CardStack()
+    layer = AnnotationLayer()
+    try:
+        stack.add_note("a")
+        stack.open_card("b")
+        stack.add_note("b")
+        quiet = Quiet()
+        clear_all, _visible = build_clear_controls(quiet, layer, stack, quiet, quiet)
+        clear_all()
+        QTest.qWait(300)
+        assert not stack.is_visible()
+    finally:
+        stack.close()
+        layer.close_all()
+
+
+def test_chips_sit_under_the_last_card(qt_app):
+    from clicky.app import chips_anchor
+    from clicky.card_stack import CardStack
+
+    stack = CardStack()
+    try:
+        stack.add_note("a")
+        stack.open_card("b")
+        stack.add_note("b")
+        assert chips_anchor(stack) == stack.cards()[1].geometry()
+    finally:
+        stack.close()

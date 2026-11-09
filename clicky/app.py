@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from clicky.annotations import AnnotationLayer
 from clicky.async_runner import AsyncRunner
 from clicky.audio_capture import MicrophoneStreamer
+from clicky.card_stack import CardStack
 from clicky.config import AVAILABLE_MODELS, EFFORT_LEVELS, ConfigError, load_settings
 from clicky.controller import CompanionController, PointTarget
 from clicky.dns_fallback import install_dns_fallback
@@ -25,7 +26,7 @@ from clicky.followup_chips import FollowUpChips
 from clicky.fonts import load_fonts
 from clicky.hotkey import VK_ESCAPE, HotkeyParseError, HotkeyPoller, KeyTapWatcher, PushToTalkEvent, parse_hotkey
 from clicky.kokoro_voice import KokoroSpeech, default_model_dir
-from clicky.lesson_card import DEFAULT_LINGER_SECONDS, LessonCard
+from clicky.lesson_card import CARD_WIDTH, DEFAULT_LINGER_SECONDS
 from clicky.overlay import BuddyOverlay
 from clicky.playback import SpeechPlayer
 from clicky.scene import parse_scene
@@ -105,24 +106,24 @@ def mask_worker_url(worker_url: str) -> str:
     return f"{parsed_url.scheme}://{first_label[:4]}…(hidden)"
 
 
-def build_clear_controls(director, annotation_layer, card, chips, overlay):
+def build_clear_controls(director, annotation_layer, cards, chips, overlay):
     """(clear_all, something_visible) for the Esc key and the tray's Clear screen item.
 
-    Clearing removes every mark, the lesson card, the follow-up chips and the speech bubble at once. The tray's
+    Clearing removes every mark, every lesson card, the follow-up chips and the speech bubble at once. The tray's
     Clear screen leaves speech playing; Esc also stops it (see build_escape_handler).
     """
 
     def clear_all() -> None:
         director.cancel()
         annotation_layer.clear()
-        card.forget_marks()
-        card.clear()
+        cards.forget_marks()
+        cards.clear()
         chips.hide_options()
         overlay.dismiss_bubble()
         overlay.release_guide()  # the pen is gone, so the buddy goes back to the mouse
 
     def something_visible() -> bool:
-        return bool(annotation_layer.visible_windows() or card.isVisible() or chips.isVisible() or overlay.has_bubble)
+        return bool(annotation_layer.visible_windows() or cards.is_visible() or chips.isVisible() or overlay.has_bubble)
 
     return clear_all, something_visible
 
@@ -138,13 +139,14 @@ def build_escape_handler(controller, clear_all, something_visible):
     return handle_escape
 
 
-def chips_anchor(card) -> QRect:
-    """Where follow-up chips go: under the lesson card, or where the card would sit when there isn't one."""
-    if card.isVisible():
-        return card.geometry()
+def chips_anchor(cards) -> QRect:
+    """Where follow-up chips go: under the last lesson card, or where a card would sit when there isn't one."""
+    geometry = cards.last_geometry()
+    if geometry is not None:
+        return geometry
     screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
     available = screen.availableGeometry() if screen else QRect(0, 0, 1280, 800)
-    return QRect(available.right() - card.width() - 16, available.top() + 56, card.width(), 0)
+    return QRect(available.right() - CARD_WIDTH - 16, available.top() + 56, CARD_WIDTH, 0)
 
 
 class KeyTapBridge(QObject):
@@ -222,7 +224,7 @@ def main() -> int:
         version_text=version_text,
     )
     annotation_layer = AnnotationLayer()
-    card = LessonCard()
+    cards = CardStack()
     chips = FollowUpChips()
     pill = StatusPill()
 
@@ -231,22 +233,38 @@ def main() -> int:
         if scene is None:
             logger.info("Ignored an animation scene that didn't parse")
             return
-        card.play_animation(scene)
+        cards.play_animation(scene)
 
     def add_card_text(kind: str, text: str) -> None:
         {
-            "title": card.set_title,
-            "heading": card.add_heading,
-            "formula": card.add_formula,
-            "highlight": card.highlight,
+            "heading": cards.add_heading,
+            "formula": cards.add_formula,
+            "highlight": cards.highlight,
         }[kind](text)
+
+    def card_event(event) -> None:
+        wide = event.label == "wide"
+        if event.kind == "title":
+            cards.set_title(event.text, wide)
+        elif event.kind == "card":
+            cards.open_card(event.text, wide)
+        elif event.kind == "step":
+            cards.add_step(event.text)
+        elif event.kind == "ring":
+            cards.ring(event.text)
+        elif event.kind == "link":
+            cards.link(event.text, event.box)
+            if event.box is not None:
+                left, top, right, bottom = event.box
+                cards.avoid(QRect(QPoint(left, top), QPoint(right, bottom)).normalized())
+            overlay.raise_()
 
     def add_mark(event) -> None:
         annotation_layer.add_mark(event)
         if event.box is not None:
             # Clicky can't see its card, so it may mark something underneath: the card moves out of the way.
             left, top, right, bottom = event.box
-            card.avoid(QRect(QPoint(left, top), QPoint(right, bottom)).normalized())
+            cards.avoid(QRect(QPoint(left, top), QPoint(right, bottom)).normalized())
         overlay.raise_()
 
     def point_at_event(event) -> None:
@@ -254,29 +272,30 @@ def main() -> int:
 
     def clear_visuals() -> None:
         annotation_layer.clear()
-        card.forget_marks()
-        card.clear()
-        card.start_reply()
+        cards.forget_marks()
+        cards.clear()
+        cards.start_reply()
         chips.hide_options()
 
     def finish_visuals() -> None:
         annotation_layer.finish()
-        card.finish()
+        cards.finish()
 
     def show_followups(options: list[str]) -> None:
         # With a card, the chips go when it fades. Without one they get the same linger on their own.
-        hide_after = None if card.isVisible() else DEFAULT_LINGER_SECONDS
-        chips.show_options(options, below=chips_anchor(card), hide_after=hide_after)
+        hide_after = None if cards.is_visible() else DEFAULT_LINGER_SECONDS
+        chips.show_options(options, below=chips_anchor(cards), hide_after=hide_after)
 
     visual_director = VisualDirector(
         annotate=add_mark,
-        note=card.add_note,
-        diagram=card.set_diagram,
+        note=cards.add_note,
+        diagram=cards.set_diagram,
         point=point_at_event,
         clear=clear_visuals,
         finish=finish_visuals,
         animate=play_animation,
         card_text=add_card_text,
+        card_event=card_event,
         followups=show_followups,
     )
 
@@ -314,19 +333,27 @@ def main() -> int:
         if state == "listening":
             chips.hide_options()
 
-    card.writing_point.connect(follow_pen)
-    card.faded.connect(chips.hide_options)
+    cards.writing_point.connect(follow_pen)
+    cards.faded.connect(chips.hide_options)
 
     def chips_follow_card() -> None:
-        if chips.isVisible() and card.isVisible():
-            chips.show_options(chips.options(), below=card.geometry())
+        geometry = cards.last_geometry()
+        if chips.isVisible() and geometry is not None:
+            chips.show_options(chips.options(), below=geometry)
 
-    card.moved.connect(chips_follow_card)
-    card.closed.connect(overlay.release_guide)  # no card, no pen to follow
-    annotation_layer.emptied.connect(card.forget_marks)  # marks gone: the card may use its usual spot again
+    def start_link(request) -> None:
+        annotation_layer.add_link(request, lambda r=request: cards.anchor_for(r.card, r.item, r.box))
+        overlay.raise_()
+
+    cards.link_started.connect(start_link)
+    cards.moved.connect(annotation_layer.refresh_links)
+    cards.moved.connect(chips_follow_card)
+    cards.card_faded.connect(annotation_layer.remove_links_of)
+    cards.closed.connect(overlay.release_guide)  # no card, no pen to follow
+    annotation_layer.emptied.connect(cards.forget_marks)  # marks gone: the card may use its usual spot again
     # Every Clicky window is always-on-top, and Windows stacks the newest one highest: lift the buddy back above
     # the card, the chips and fresh marks so it is never drawn behind them.
-    card.appeared.connect(overlay.raise_)
+    cards.appeared.connect(overlay.raise_)
     chips.appeared.connect(overlay.raise_)
     pill.appeared.connect(overlay.raise_)
     controller.state_changed.connect(on_state_for_pen_and_chips)
@@ -334,10 +361,10 @@ def main() -> int:
 
     tray.model_selected.connect(controller.set_model)
     tray.effort_selected.connect(controller.set_effort)
-    tray.notepad_toggled.connect(card.set_enabled)
+    tray.notepad_toggled.connect(cards.set_enabled)
     tray.notepad_toggled.connect(lambda enabled: None if enabled else overlay.release_guide())
     tray.always_visible_toggled.connect(overlay.set_always_visible)
-    clear_all, something_visible = build_clear_controls(visual_director, annotation_layer, card, chips, overlay)
+    clear_all, something_visible = build_clear_controls(visual_director, annotation_layer, cards, chips, overlay)
     tray.clear_requested.connect(clear_all)
     escape_bridge = KeyTapBridge()
 
@@ -363,7 +390,7 @@ def main() -> int:
             logger.debug("Error closing HTTP client", exc_info=True)
         runner.stop()
         annotation_layer.close_all()
-        card.close()
+        cards.close()
         chips.close()
         pill.close()
         tray.hide()

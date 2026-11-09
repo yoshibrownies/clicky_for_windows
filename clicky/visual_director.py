@@ -31,6 +31,7 @@ class VisualDirector(QObject):
         finish: Callable[[], None],
         animate: Callable[[str], None] | None = None,
         card_text: Callable[[str, str], None] | None = None,
+        card_event: Callable[[object], None] | None = None,
         followups: Callable[[list[str]], None] | None = None,
         estimate_duration: Callable[[str], float] = estimated_duration_seconds,
         parent: QObject | None = None,
@@ -39,6 +40,7 @@ class VisualDirector(QObject):
         self._sinks = {"underline": annotate, "circle": annotate, "point": point}
         self._animate = animate or (lambda scene_text: None)
         self._card_text = card_text or (lambda kind, text: None)
+        self._card_event = card_event or (lambda event: None)
         self._followups = followups or (lambda options: None)
         self._pending_followups: list[str] = []
         self._note = note
@@ -128,7 +130,9 @@ class VisualDirector(QObject):
                 self._note(event.text)
             elif event.kind == "diagram":
                 self._diagram(event.text)
-            elif event.kind in ("title", "heading", "formula", "highlight"):
+            elif event.kind in ("title", "card", "step", "ring", "link"):
+                self._card_event(event)
+            elif event.kind in ("heading", "formula", "highlight"):
                 self._card_text(event.kind, event.text)
             elif event.kind == "animate":
                 self._animate(event.text)

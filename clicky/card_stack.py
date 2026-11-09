@@ -192,6 +192,10 @@ class CardStack(QObject):
         if self._cards:
             self._cards[0].place_at(None)
 
+    def close(self) -> None:
+        for card in self._cards:
+            card.close()
+
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
         for card in self._cards:

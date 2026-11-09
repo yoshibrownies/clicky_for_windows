@@ -204,6 +204,9 @@ def test_clear_all_reaches_every_visual_and_reports_visibility(qt_app):
 
         cancel = dismiss_bubble = hide_options = release_guide = forget_marks = clear
 
+        def is_visible(self):
+            return self.visible
+
         def isVisible(self):  # noqa: N802 (mirrors Qt)
             return self.visible
 
@@ -214,19 +217,19 @@ def test_clear_all_reaches_every_visual_and_reports_visibility(qt_app):
         def has_bubble(self):
             return self.visible
 
-    director, layer, card, chips, overlay = (
+    director, layer, cards, chips, overlay = (
         Fake("director"),
         Fake("layer"),
-        Fake("card", visible=True),
+        Fake("cards", visible=True),
         Fake("chips"),
         Fake("overlay"),
     )
-    clear_all, something_visible = build_clear_controls(director, layer, card, chips, overlay)
+    clear_all, something_visible = build_clear_controls(director, layer, cards, chips, overlay)
     assert something_visible()
     clear_all()
     # the card forgets its marks then clears; the overlay drops the bubble, then frees the buddy
-    assert calls == ["director", "layer", "card", "card", "chips", "overlay", "overlay"]
-    card.visible = False
+    assert calls == ["director", "layer", "cards", "cards", "chips", "overlay", "overlay"]
+    cards.visible = False
     assert not something_visible()
 
 

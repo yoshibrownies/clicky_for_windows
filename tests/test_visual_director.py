@@ -123,6 +123,7 @@ def test_card_text_goes_to_the_card_and_followups_arrive_once_at_the_end(qt_app)
     sinks = Sinks()
     director = sinks.make_director(
         card_text=lambda kind, text: sinks.calls.append((kind, text)),
+        card_event=lambda event: sinks.calls.append((event.kind, event.text)),
         followups=lambda options: sinks.calls.append(("followups", tuple(options))),
     )
     director.start(
@@ -154,3 +155,12 @@ def test_no_followups_after_an_interruption(qt_app):
     director.cancel()
     director.on_playback_finished()
     assert not any(call[0] == "followups" for call in sinks.calls)
+
+
+def test_director_routes_new_card_events(qt_app):
+    seen = []
+    director = Sinks().make_director(card_event=seen.append)
+    events = [ScreenVisualEvent(kind=k, fraction=0.0, text="x") for k in ("title", "card", "step", "ring")]
+    events.append(ScreenVisualEvent(kind="link", fraction=0.0, text="x", box=(1, 1, 50, 50)))
+    director.start(VisualPlan("hi", tuple(events), has_audio=True))
+    assert [e.kind for e in seen] == ["title", "card", "step", "ring", "link"]

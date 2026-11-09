@@ -80,3 +80,63 @@ def test_second_card_keeps_its_placed_spot(qt_app):
     expected = place_beside(first.geometry(), second.size(), screen.availableGeometry())
     assert second.pos() == expected
     assert second.pos() != first.pos()
+
+
+def _screen_rect(card) -> QRect:
+    screen = QGuiApplication.screenAt(card.geometry().center()) or QGuiApplication.primaryScreen()
+    return screen.availableGeometry()
+
+
+def test_new_card_avoids_marks_drawn_before_it_opened(qt_app):
+    stack = make_stack()
+    stack.add_note("first")
+    first = stack.cards()[0]
+    available = _screen_rect(first)
+    mark = QRect(first.geometry().right() + 1, first.geometry().top(), 200, 200)
+    mark = mark.intersected(available) if mark.isValid() else mark
+    stack.avoid(mark)
+    stack.open_card("second")
+    stack.add_note("x")
+    second = stack.cards()[1]
+    assert not second.geometry().intersects(mark)
+
+
+def test_forget_marks_clears_the_stacks_marks(qt_app):
+    stack = make_stack()
+    stack.add_note("first")
+    stack.avoid(QRect(0, 0, 50, 50))
+    stack.forget_marks()
+    assert stack._live_marks() == []
+
+
+def test_reused_visible_spare_gets_spot_and_width(qt_app):
+    stack = CardStack()
+    stack.add_note("a")
+    stack.open_card("b")
+    stack.add_note("b")
+    stack.start_reply()
+    spare = stack.cards()[1]
+    assert spare.isVisible()  # still up from the last reply
+    first = stack.cards()[0]
+    stack.open_card("again", wide=True)
+    assert spare.card_width == 680 and spare.title == "again"
+    spare.add_note("fresh")
+    expected = place_beside(first.geometry(), spare.size(), _screen_rect(first), occupied=[first.geometry()])
+    assert spare.pos() == expected
+
+
+def test_third_card_never_lands_on_the_first(qt_app):
+    stack = make_stack()
+    stack.add_note("first")
+    first = stack.cards()[0]
+    available = _screen_rect(first)
+    first.move(available.left() + 10, available.top() + 10)
+    stack.open_card("second")
+    stack.add_note("two")
+    second = stack.cards()[1]
+    second.move(available.right() - second.width() - 5, available.top() + 10)
+    stack.open_card("third")
+    stack.add_note("three")
+    third = stack.cards()[2]
+    assert not third.geometry().intersects(first.geometry())
+    assert not third.geometry().intersects(second.geometry())

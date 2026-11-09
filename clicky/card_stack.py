@@ -1,6 +1,8 @@
 """Up to three lesson cards per reply, placed beside each other; the newest card takes new content."""
 
-from collections.abc import Callable
+import math
+import time
+from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import QObject, QPoint, QRect, QSize, Signal
 from PySide6.QtGui import QGuiApplication
@@ -12,14 +14,23 @@ from clicky.visuals import MAX_CARDS
 CARD_GAP = 16
 
 
-def place_beside(previous: QRect, size: QSize, available: QRect, gap: int = CARD_GAP) -> QPoint:
-    """Top-left for a card next to `previous`: right of it if it fits, else left, else below (clamped on screen)."""
-    right = previous.right() + 1 + gap
-    if right + size.width() - 1 <= available.right():
-        return QPoint(right, previous.top())
-    left = previous.left() - gap - size.width()
-    if left >= available.left():
-        return QPoint(left, previous.top())
+def place_beside(
+    previous: QRect, size: QSize, available: QRect, gap: int = CARD_GAP, occupied: Sequence[QRect] = ()
+) -> QPoint:
+    """Top-left for a card next to `previous`: right of it if it fits, else left, else below (clamped on screen).
+
+    A right or left spot that would overlap any `occupied` rect is skipped.
+    """
+
+    def free(spot: QPoint) -> bool:
+        return not any(QRect(spot, size).intersects(rect) for rect in occupied)
+
+    right = QPoint(previous.right() + 1 + gap, previous.top())
+    if right.x() + size.width() - 1 <= available.right() and free(right):
+        return right
+    left = QPoint(previous.left() - gap - size.width(), previous.top())
+    if left.x() >= available.left() and free(left):
+        return left
     x = max(available.left(), min(previous.left(), available.right() + 1 - size.width()))
     y = max(available.top(), min(previous.bottom() + 1 + gap, available.bottom() + 1 - size.height()))
     return QPoint(x, y)
@@ -40,6 +51,8 @@ class CardStack(QObject):
         self._cards: list[LessonCard] = []
         self._in_use = 1  # how many cards the current reply has opened
         self._enabled = True
+        self._marks: list[tuple[QRect, float]] = []  # live avoid rects (global) with their expiry
+        self._opening = False
 
     def cards(self) -> list[LessonCard]:
         return list(self._cards)
@@ -56,6 +69,7 @@ class CardStack(QObject):
     def _make_card(self, wide: bool) -> LessonCard:
         card = self._factory(wide)
         card.set_enabled(self._enabled)
+        self._replay_marks(card)
         card.writing_point.connect(self.writing_point)
         card.appeared.connect(self.appeared)
         card.moved.connect(self.moved)
@@ -67,6 +81,8 @@ class CardStack(QObject):
 
     def _on_card_faded(self, card: LessonCard) -> None:
         self.card_faded.emit(card)
+        if self._opening:
+            return
         if not self.is_visible():
             self._in_use = 1
             self.faded.emit()
@@ -84,15 +100,44 @@ class CardStack(QObject):
             card.set_wide(wide)
         card.set_title(text)
 
+    def _live_marks(self) -> list[tuple[QRect, float]]:
+        now = time.monotonic()
+        self._marks = [(rect, expires) for rect, expires in self._marks if expires > now]
+        return list(self._marks)
+
+    def _replay_marks(self, card: LessonCard) -> None:
+        card.forget_marks()
+        now = time.monotonic()
+        for rect, expires in self._live_marks():
+            card.avoid(rect, None if math.isinf(expires) else expires - now)
+
     def open_card(self, title: str, wide: bool = False) -> None:
         if self._in_use >= MAX_CARDS:
             return
         previous = self._current()
-        card = self._cards[self._in_use] if self._in_use < len(self._cards) else self._make_card(wide)
+        self._opening = True
+        try:
+            if self._in_use < len(self._cards):
+                card = self._cards[self._in_use]
+                if card.isVisible() or card.content_blocks():
+                    card.discard()  # still fading from the last reply: start clean so width and spot apply
+                self._replay_marks(card)
+            else:
+                card = self._make_card(wide)
+        finally:
+            self._opening = False
         card.set_wide(wide)
         screen = QGuiApplication.screenAt(previous.geometry().center()) or QGuiApplication.primaryScreen()
         if screen is not None:
-            card.place_at(place_beside(previous.geometry(), card.size(), screen.availableGeometry()))
+            available = screen.availableGeometry()
+            cards = [c.geometry() for c in self._cards[: self._in_use]]
+            marks = [rect for rect, _ in self._live_marks()]
+            spot = place_beside(previous.geometry(), card.size(), available, occupied=cards + marks)
+            if QRect(spot, card.size()).intersects(previous.geometry()) or any(
+                QRect(spot, card.size()).intersects(rect) for rect in cards
+            ):
+                spot = place_beside(previous.geometry(), card.size(), available, occupied=cards)
+            card.place_at(spot)
         self._in_use += 1
         card.set_title(title)
 
@@ -153,9 +198,12 @@ class CardStack(QObject):
             card.set_enabled(enabled)
 
     def forget_marks(self) -> None:
+        self._marks = []
         for card in self._cards:
             card.forget_marks()
 
     def avoid(self, rect: QRect, seconds: float | None = None) -> None:
+        expires = math.inf if seconds is None else time.monotonic() + seconds
+        self._marks.append((QRect(rect), expires))
         for card in self._cards:
             card.avoid(rect, seconds)

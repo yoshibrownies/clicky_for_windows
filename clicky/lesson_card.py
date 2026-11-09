@@ -599,6 +599,10 @@ class LessonCard(QWidget):
         self._active_fade_seconds = self._fade_seconds
         self._timer.start(FRAME_INTERVAL_MS)
 
+    def discard(self) -> None:
+        """Drop the card at once, with no fade (it is about to be reused)."""
+        self._reset()
+
     def clear(self) -> None:
         if self._blocks and self.isVisible():
             self._fade_at = time.monotonic()

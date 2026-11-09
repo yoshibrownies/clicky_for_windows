@@ -170,7 +170,8 @@ def find_icon(words) -> str | None:
     picture). Stop words and single letters are ignored; an alias for the whole phrase wins; then an exact name beats a
     name holding all the words, which beats name-or-tags holding all of them (several words only, and one must be in
     the name), which beats a partial match (most of the words, one of them a whole part of the name; never a tag alone).
-    Between those, with several words, the first word with an alias decides. Rarer words count more; ties go
+    Otherwise, with several words, only the last word (the head noun) counts: its alias, else a name holding it.
+    Rarer words count more; ties go
     to the shorter name."""
     if not isinstance(words, str):
         return None
@@ -211,14 +212,13 @@ def find_icon(words) -> str | None:
             best = (score, name)
     if best and best[0][0] >= 2:
         return best[1]
-    for token in tokens if several else ():
-        if ICON_ALIASES.get(token) in library:
-            return ICON_ALIASES[token]
-    if several:  # the head noun is usually last: "coffee beans" -> a coffee icon only if no icon is named "beans"
-        for token in reversed(tokens):
-            named = sorted((name for name in library if token in name.split("-")), key=lambda n: (len(n), n))
-            if named:
-                return named[0]
+    if several:  # only the head noun (the last word) may stand for the phrase; modifiers never do
+        head = tokens[-1]
+        if ICON_ALIASES.get(head) in library:
+            return ICON_ALIASES[head]
+        forms = _word_forms(head)
+        named = sorted((name for name in library if forms & set(name.split("-"))), key=lambda n: (len(n), n))
+        return named[0] if named else None
     return best[1] if best else None
 
 

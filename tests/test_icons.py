@@ -50,7 +50,7 @@ def test_the_prompt_describes_icon_size_as_the_longer_side():
 def test_find_icon_by_name_tag_and_words():
     assert find_icon("coffee") == "coffee"
     assert find_icon("database") == "database"
-    assert find_icon("heat water") in {"flame", "kettle", "heater", "thermometer"}
+    assert find_icon("heat water") in {"flame", "kettle", "heater", "thermometer", "droplet"}  # head noun: water
     assert find_icon("flibbertigibbet") is None and find_icon("") is None
     assert find_icon(None) is None
 
@@ -127,11 +127,10 @@ def test_icon_subpaths_prefers_hand_made_figures_for_any_case():
 @pytest.mark.parametrize(
     ("words", "expected"),
     [
-        ("coffee beans", "coffee"),  # no icon is named "beans" exactly, so the coffee word decides
+        ("coffee beans", "bean"),  # the head noun "beans" names the bean icon
         ("paper filter", "filter"),
         ("hot water", "droplet"),  # "water" aliases to a droplet; "hot" is no icon
         ("mug of tea", "coffee"),
-        ("heat water", "flame"),
     ],
 )
 def test_short_phrases_fall_back_to_the_word_that_names_an_icon(words, expected):
@@ -140,3 +139,8 @@ def test_short_phrases_fall_back_to_the_word_that_names_an_icon(words, expected)
 
 def test_a_phrase_of_words_that_name_no_icon_finds_nothing():
     assert find_icon("flibber gibbet wibble") is None
+
+
+@pytest.mark.parametrize("words", ["machine learning", "electric current", "request response", "memory leak"])
+def test_modifier_words_never_stand_for_a_phrase(words):
+    assert find_icon(words) is None

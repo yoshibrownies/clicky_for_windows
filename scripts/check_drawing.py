@@ -15,13 +15,16 @@ import asyncio
 import os
 import re
 import time
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+from clicky.app import mask_worker_url
 from clicky.claude_client import StreamFinished, TextDelta, build_chat_request_body
 from clicky.config import is_openai_model, load_settings
+from clicky.dns_fallback import install_dns_fallback
 from clicky.icons import icon_subpaths
 from clicky.kokoro_voice import KokoroSpeech, default_model_dir
 from clicky.openai_client import build_openai_chat_request_body
@@ -73,7 +76,7 @@ async def ask(services: WorkerServices, model: str, effort: str, question: str) 
             elif isinstance(event, StreamFinished):
                 pass
     except Exception as error:  # a dev tool: report and carry on with the other questions
-        result.error = f"{type(error).__name__}: {error}"
+        result.error = describe_error(error)
     result.reply_seconds = time.monotonic() - started
     if not spoken_done:
         result.spoken_part_seconds = result.reply_seconds
@@ -112,7 +115,7 @@ def time_kokoro(results: list[Result]) -> bool:
     try:
         kokoro.load()
     except Exception as error:
-        print(f"Kokoro not available, skipping synthesis timing: {error}")
+        print(f"Kokoro not available, skipping synthesis timing: {describe_error(error)}")
         return False
     for result in results:
         spoken = result.metrics.get("spoken_text", "")
@@ -127,9 +130,15 @@ async def run(model: str, effort: str, services: WorkerServices) -> list[Result]
     return list(await asyncio.gather(*(ask(services, model, effort, q) for q in QUESTIONS)))
 
 
+def describe_error(error: Exception) -> str:
+    """Exception type plus its message with anything URL-like masked (stream errors can embed the Worker URL)."""
+    message = re.sub(r"https?://\S+", lambda match: mask_worker_url(match.group(0)), str(error))
+    return f"{type(error).__name__}: {message}"
+
+
 def default_env_file() -> Path:
     """This repo's env file; in a git worktree (which has none), the main checkout's."""
-    own = PROJECT_ROOT / (".en" + "v")
+    own = PROJECT_ROOT / ".env"
     if own.is_file():
         return own
     for parent in PROJECT_ROOT.parents:
@@ -145,6 +154,7 @@ def main() -> None:
     arguments = parser.parse_args()
     load_dotenv(arguments.env)
     settings = load_settings(os.environ)
+    install_dns_fallback([urlparse(settings.worker_base_url).hostname or ""])  # as the app does at startup
     services = WorkerServices(settings)
     results = asyncio.run(run(settings.model, settings.effort, services))
     for result in results:
@@ -164,10 +174,14 @@ def main() -> None:
             f"{m['spoken_chars']}  {result.spoken_part_seconds:.1f}  {result.reply_seconds:.1f}  {kokoro}  {total}"
             + (f"  ERROR {result.error}" if result.error else "")
         )
-    average = sum(r.metrics["visuals_per_sentence"] for r in results) / len(results)
-    print(f"average visuals/sentence: {average:.2f}")
+    answered = [r for r in results if not r.error]  # errored questions don't count towards the numbers below
+    if not answered:
+        print("every question failed")
+        return
+    average = sum(r.metrics["visuals_per_sentence"] for r in answered) / len(answered)
+    print(f"average visuals/sentence: {average:.2f} over {len(answered)} answered")
     if have_kokoro:
-        worst = max(r.spoken_part_seconds + (r.kokoro_seconds or 0) for r in results)
+        worst = max(r.spoken_part_seconds + (r.kokoro_seconds or 0) for r in answered)
         verdict = "REQUIRED" if worst >= 12 else "not needed"
         print(f"worst spoken-part + Kokoro: {worst:.1f}s -> sentence-by-sentence speech {verdict} (threshold 12s)")
     if arguments.save:

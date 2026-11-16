@@ -21,7 +21,6 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-from clicky.app import mask_worker_url
 from clicky.claude_client import StreamFinished, TextDelta, build_chat_request_body
 from clicky.config import is_openai_model, load_settings
 from clicky.dns_fallback import install_dns_fallback
@@ -130,9 +129,23 @@ async def run(model: str, effort: str, services: WorkerServices) -> list[Result]
     return list(await asyncio.gather(*(ask(services, model, effort, q) for q in QUESTIONS)))
 
 
+SECRET_HOSTS: set[str] = set()  # the Worker's own hostname, filled in by main() once the settings are loaded
+URL_PATTERN = re.compile(r"(?:https?|wss?)://\S+", re.IGNORECASE)
+WORKERS_DEV_HOST_PATTERN = re.compile(r"[\w.-]*\.workers\.dev(?::\d+)?", re.IGNORECASE)
+
+
+def mask_host(host: str) -> str:
+    return f"{host.split('.', 1)[0][:4]}...(hidden)"
+
+
 def describe_error(error: Exception) -> str:
-    """Exception type plus its message with anything URL-like masked (stream errors can embed the Worker URL)."""
-    message = re.sub(r"https?://\S+", lambda match: mask_worker_url(match.group(0)), str(error))
+    """Exception type plus its message with the Worker's URL / host masked, wherever and however it appears
+    (full http/https/ws/wss URL, bare host, host:port, any *.workers.dev host)."""
+    message = str(error)
+    message = URL_PATTERN.sub(lambda match: mask_host(urlparse(match.group(0)).hostname or "") + "/...", message)
+    for host in SECRET_HOSTS:
+        message = re.sub(re.escape(host) + r"(?::\d+)?", mask_host(host), message, flags=re.IGNORECASE)
+    message = WORKERS_DEV_HOST_PATTERN.sub(lambda match: mask_host(match.group(0)), message)
     return f"{type(error).__name__}: {message}"
 
 
@@ -154,7 +167,10 @@ def main() -> None:
     arguments = parser.parse_args()
     load_dotenv(arguments.env)
     settings = load_settings(os.environ)
-    install_dns_fallback([urlparse(settings.worker_base_url).hostname or ""])  # as the app does at startup
+    worker_host = urlparse(settings.worker_base_url).hostname or ""
+    if worker_host not in ("localhost", "127.0.0.1", "::1"):
+        SECRET_HOSTS.add(worker_host)
+    install_dns_fallback([worker_host])  # as the app does at startup
     services = WorkerServices(settings)
     results = asyncio.run(run(settings.model, settings.effort, services))
     for result in results:
@@ -174,6 +190,11 @@ def main() -> None:
             f"{m['spoken_chars']}  {result.spoken_part_seconds:.1f}  {result.reply_seconds:.1f}  {kokoro}  {total}"
             + (f"  ERROR {result.error}" if result.error else "")
         )
+    if arguments.save:
+        folder = Path(arguments.save)
+        folder.mkdir(parents=True, exist_ok=True)
+        for number, result in enumerate(results, 1):
+            (folder / f"q{number}.txt").write_text(f"QUESTION: {result.question}\n\n{result.text}\n", encoding="utf-8")
     answered = [r for r in results if not r.error]  # errored questions don't count towards the numbers below
     if not answered:
         print("every question failed")
@@ -184,11 +205,6 @@ def main() -> None:
         worst = max(r.spoken_part_seconds + (r.kokoro_seconds or 0) for r in answered)
         verdict = "REQUIRED" if worst >= 12 else "not needed"
         print(f"worst spoken-part + Kokoro: {worst:.1f}s -> sentence-by-sentence speech {verdict} (threshold 12s)")
-    if arguments.save:
-        folder = Path(arguments.save)
-        folder.mkdir(parents=True, exist_ok=True)
-        for number, result in enumerate(results, 1):
-            (folder / f"q{number}.txt").write_text(f"QUESTION: {result.question}\n\n{result.text}\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -48,6 +48,8 @@ class VisualDirector(QObject):
         self._fill_scene = fill_scene or (lambda name, scene: False)
         self._drop_pending = drop_pending or (lambda after: None)
         self._reserved: set[str] = set()  # scene names whose slot this reply has reserved
+        self._expected: set[str] = set()  # scene names this reply's plan has a pending animate event for
+        self._early_scenes: dict[str, str] = {}  # scenes that arrived before their tag's turn (json text)
         self._grace_timer = QTimer(self)
         self._grace_timer.setSingleShot(True)
         self._grace_timer.timeout.connect(self._on_grace_over)
@@ -74,6 +76,8 @@ class VisualDirector(QObject):
         self._stop_timer()
         self._grace_timer.stop()
         self._reserved = set()
+        self._early_scenes = {}
+        self._expected = {event.label for event in plan.events if event.kind == "animate" and not event.text}
         self._clear()
         # Follow-up questions aren't timed: they're offered once the answer is over.
         self._pending_followups = [event.text for event in plan.events if event.kind == "followup"]
@@ -97,15 +101,21 @@ class VisualDirector(QObject):
         """The reply was interrupted: forget its pending events without drawing them."""
         self._stop_timer()
         self._grace_timer.stop()
+        self._reserved = set()
+        self._expected = set()
+        self._early_scenes = {}
         self._timeline = None
         self._pending_followups = []
 
     def deliver_scene(self, name: str, scene_json: str) -> None:
         """A scene block finished streaming: fill the slot its [ANIMATE:name] reserved (others are ignored)."""
-        if name not in self._reserved:
+        if name not in self._reserved and name not in self._expected:
             return
         scene = parse_scene(scene_json)
         if scene is None:
+            return
+        if name not in self._reserved:
+            self._early_scenes[name] = scene_json  # its tag hasn't come up yet: play it when it does
             return
         try:
             if self._fill_scene(name, scene):
@@ -171,6 +181,8 @@ class VisualDirector(QObject):
                 self._card_event(event)
             elif event.kind in ("heading", "formula", "highlight"):
                 self._card_text(event.kind, event.text)
+            elif event.kind == "animate" and not event.text and event.label in self._early_scenes:
+                self._animate(self._early_scenes.pop(event.label))
             elif event.kind == "animate" and not event.text:
                 self._reserved.add(event.label)
                 self._card_event(event)

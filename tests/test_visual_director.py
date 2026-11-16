@@ -220,3 +220,24 @@ def test_start_cancels_the_grace_timer(qt_app, monkeypatch):
     director.start(VisualPlan("again", (), has_audio=True))
     pump_until(lambda: bool(dropped), timeout=0.3)
     assert dropped == []
+
+
+def test_scene_delivered_before_its_tag_plays_when_the_tag_fires(qt_app):
+    import json
+
+    played, reserved, dropped = [], [], []
+    director = Sinks().make_director(animate=played.append, card_event=reserved.append, drop_pending=dropped.append)
+    scene_json = json.dumps({"duration": 1, "objects": [{"type": "circle", "x": 1, "y": 1}]})
+    event = ScreenVisualEvent(kind="animate", fraction=0.5, text="", label="roll")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    director.deliver_scene("stranger", scene_json)
+    director.deliver_scene("roll", scene_json)
+    assert played == [] and reserved == []
+    director.on_progress(0.6)
+    assert played == [scene_json] and reserved == []
+    director.on_playback_finished()
+    assert director._reserved == set() and not director._grace_timer.isActive()
+    director.start(VisualPlan("again", (), has_audio=True))
+    director.deliver_scene("roll", scene_json)
+    director.on_progress(1.0)
+    assert played == [scene_json]

@@ -548,6 +548,9 @@ class LessonCard(QWidget):
         kept = [block for block in self._blocks if not (block.kind == "pending" and block.starts_at <= after)]
         if len(kept) != len(self._blocks):
             self._blocks = kept
+            height = self._content_height()
+            if height < self.height():
+                self.resize(self.width(), height)
             self._note_scroll(time.monotonic())
             self.update()
 

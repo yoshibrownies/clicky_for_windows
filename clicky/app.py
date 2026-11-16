@@ -329,6 +329,7 @@ def main() -> int:
         overlay.fly_to(target.global_x, target.global_y, target.label)
 
     controller.point_requested.connect(point_at)
+    player.started.connect(controller.handle_playback_started)  # the real first sound, for the timing log
     player.finished.connect(controller.handle_playback_finished)
     player.failed.connect(controller.handle_voice_failed)
     player.progress.connect(controller.handle_playback_progress)  # where you'd got to, if you cut it off

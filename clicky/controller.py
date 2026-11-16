@@ -96,8 +96,17 @@ ELEVENLABS_QUOTA_USED_UP = "elevenlabs credits are used up"
 
 # Yoshi's hard limit: never more than this from the end of the question to the first sound (or the answer shown).
 ANSWER_DEADLINE_SECONDS = 15.0
+# Every deadline decision is made this early: the hop to the GUI thread and the Windows voice starting (~0.3 s) still
+# fit before ANSWER_DEADLINE_SECONDS.
+ACT_BY_SECONDS = ANSWER_DEADLINE_SECONDS - 1.0
 # Said in the Windows voice at the deadline when not even one full sentence of the answer has arrived.
 HOLDING_LINE = "still thinking, one moment."
+# After the holding line: the first full sentence is spoken as soon as it exists; with none this long after the
+# holding line, TOO_SLOW_LINE is said instead and the answer is dropped.
+HOLDING_ANSWER_SECONDS = 10.0
+TOO_SLOW_LINE = "sorry, that's taking too long — try again."
+# After the holding line, the voice for the (complete) answer gets this long before the Windows voice says it.
+HOLDING_VOICE_SECONDS = 3.0
 # How often a wait re-reads the clock for the deadline (the wait itself ends the moment its result is ready).
 DEADLINE_CHECK_SECONDS = 0.1
 
@@ -121,6 +130,11 @@ def last_sentence_end(text: str) -> int:
     """Where the last complete sentence ends (see `sentence_ends`). 0 if there is no complete sentence yet."""
     ends = sentence_ends(text)
     return ends[-1] if ends else 0
+
+
+def cut_point(text: str) -> int:
+    """Where a deadline cuts `text`: after its last complete sentence (see `sentence_ends`). 0 if there is none."""
+    return last_sentence_end(text)
 
 
 # A sentence shorter than this is spoken in one clip with the next one, so the voice doesn't sound choppy.
@@ -174,6 +188,18 @@ class CompanionReply:
     # Spoken sentence by sentence: `speech_audio` is the first clip, and these are every clip's share of
     # `spoken_text` (the later clips follow through `_clip_ready`). Empty for an answer in one clip.
     clip_text_lengths: tuple[int, ...] = ()
+
+
+@dataclass
+class _AnswerTiming:
+    """One answer's moments on the monotonic clock (GUI thread), logged together once the last of them is known."""
+
+    generation: int
+    spoken_part_at: float | None
+    audio_at: float | None
+    requested_at: float  # playback asked for (or, with no voice, the answer shown)
+    first_sound_at: float | None = None  # the player really started (with no voice: requested_at)
+    completed_at: float | None = None  # the reply stream ended
 
 
 @dataclass
@@ -324,6 +350,7 @@ class CompanionController(QObject):
     _scene_streamed = Signal(int, str, str)  # generation, name, scene JSON
     _reply_complete = Signal(int, float)  # generation, monotonic time the stream ended
     _holding_line = Signal(int)  # generation: the deadline came with no full sentence yet
+    _too_slow = Signal(int)  # generation: still no full sentence HOLDING_ANSWER_SECONDS after the holding line
     _clip_ready = Signal(int, object)  # generation, audio of the next sentence clip
     _clips_failed = Signal(int, str)  # generation, the rest of the answer (a clip couldn't be made)
     _interaction_failed = Signal(int, str)
@@ -369,13 +396,14 @@ class CompanionController(QObject):
         self._fallback_text = ""  # what the Windows voice is saying, shown as text if it fails too
         # When the question ended (push-to-talk released / typed question sent), on the monotonic clock.
         self._question_ended_at: float | None = None
-        # (generation, spoken part, audio, first sound) waiting for "reply complete" to be logged as one line.
-        self._answer_timing: tuple[int, float | None, float | None, float] | None = None
+        # The answer's timing, logged as one line once both its first sound and "reply complete" are known.
+        self._answer_timing: _AnswerTiming | None = None
         # The generation whose holding line may still be playing (stopped before its answer plays).
         self._holding_generation: int | None = None
 
         self._reply_ready.connect(self._on_reply_ready)
         self._holding_line.connect(self._on_holding_line)
+        self._too_slow.connect(self._on_too_slow)
         self._clip_ready.connect(self._on_clip_ready)
         self._clips_failed.connect(self._on_clips_failed)
         self._scene_streamed.connect(self._on_scene_streamed)
@@ -481,14 +509,28 @@ class CompanionController(QObject):
 
     @Slot(str)
     def handle_voice_failed(self, message: str) -> None:
-        """The Windows voice couldn't speak either: show the answer as text, as when there was no voice at all."""
+        """The Windows voice couldn't speak either: show the answer as text, as when there was no voice at all
+        (the holding line too, while the answer is still on its way)."""
+        if self.state is CompanionState.PROCESSING and self._holding_generation == self._generation:
+            logger.warning("Windows voice failed on the holding line: %s", message)
+            self._holding_generation = None
+            self.notice.emit(HOLDING_LINE)
+            return
         if self.state is not CompanionState.RESPONDING:
             return
         logger.warning("Windows voice failed: %s", message)
+        self._note_first_sound()  # shown now
         self._remember_heard(1.0)  # shown in full
         self._set_state(CompanionState.IDLE)
         if self._fallback_text:
             self.notice.emit(self._fallback_text)
+
+    @Slot()
+    def handle_playback_started(self) -> None:
+        """The player really started (VoiceOutput's `started`): the answer's first sound, for the timing log. The
+        holding line starting (still PROCESSING) is not the answer's first sound."""
+        if self.state is CompanionState.RESPONDING:
+            self._note_first_sound()
 
     @Slot(float)
     def handle_playback_progress(self, fraction: float) -> None:
@@ -556,9 +598,13 @@ class CompanionController(QObject):
         of the stream). The voice is fetched then and the reply played as soon as it is ready, while the scene
         blocks keep streaming in; each one that completes after that goes out through `scene_arrived`.
 
-        Never more than ANSWER_DEADLINE_SECONDS after the question: if the spoken part isn't complete by then, the
-        answer is cut after its last full sentence and the Windows voice says it (no full sentence yet: the holding
-        line, then the answer when it is ready); if only the voice is late, the Windows voice says the answer."""
+        Never more than ANSWER_DEADLINE_SECONDS after the question (decided at ACT_BY_SECONDS, so the sound starts
+        in time): if the spoken part isn't complete by then, the answer is cut after its last full sentence and the
+        Windows voice says it; if only the voice is late, the Windows voice
+        says the answer. With no full sentence yet, the holding line is said; then the first full sentence is spoken
+        as soon as it exists (cut the same way), or the whole spoken part if it completes first (its voice gets
+        HOLDING_VOICE_SECONDS); with neither HOLDING_ANSWER_SECONDS after the holding line, TOO_SLOW_LINE is said and
+        the answer dropped."""
         build_request_body = build_openai_chat_request_body if is_openai_model(self.model) else build_chat_request_body
         request_body = build_request_body(
             model=self.model,
@@ -568,7 +614,6 @@ class CompanionController(QObject):
             screenshots=[(capture.jpeg_bytes, capture.label) for capture in screen_captures],
             user_transcript=transcript,
         )
-        deadline: float | None = question_ended_at + ANSWER_DEADLINE_SECONDS
         streaming = _StreamingReply()
         spoken_part_complete = asyncio.Event()
 
@@ -644,33 +689,47 @@ class CompanionController(QObject):
                 )
             )
 
+        def speak_cut(when: str) -> int:
+            """Speak the answer so far, up to its last full sentence, in the Windows voice; returns the cut point.
+            The spoken part has no <scene yet, so all of the text so far is speech."""
+            cut = cut_point(streaming.text)
+            cut_part = streaming.text[:cut]
+            logger.info(
+                "answer cut off %s: speaking the first %d chars (up to the last full sentence) with the Windows voice",
+                when,
+                len(cut_part),
+            )
+            emit_reply(cut_part, plan_reply(cut_part), None, None, self._monotonic(), windows_voice=True)
+            return cut
+
         reader = asyncio.ensure_future(read_stream())
         spoken_part_waiter = asyncio.ensure_future(spoken_part_complete.wait())
         speech_task: asyncio.Future | None = None
         later_clips_task: asyncio.Future | None = None
         cut_at: int | None = None  # where the deadline cut the spoken part
+        after_holding_line = False
         try:
-            if not await self._wait_until_deadline(spoken_part_waiter, deadline):
-                # The deadline came first; the spoken part so far has no <scene yet, so all of it is speech.
-                sentence_end = last_sentence_end(streaming.text)
-                if sentence_end > 0:
-                    cut_at = sentence_end
-                    cut_part = streaming.text[:sentence_end]
-                    logger.info(
-                        "answer cut off at %.0f s: speaking the first %d chars (up to the last full sentence) "
-                        "with the Windows voice",
-                        ANSWER_DEADLINE_SECONDS,
-                        len(cut_part),
-                    )
-                    emit_reply(cut_part, plan_reply(cut_part), None, None, self._monotonic(), windows_voice=True)
+            if not await self._wait_until_deadline(spoken_part_waiter, question_ended_at + ACT_BY_SECONDS):
+                if cut_point(streaming.text) > 0:
+                    cut_at = speak_cut(f"at {ACT_BY_SECONDS:.0f} s")
                 else:
+                    holding_at = self._monotonic()
                     logger.info(
-                        "no full sentence by %.0f s: saying the holding line, the answer follows when ready",
-                        ANSWER_DEADLINE_SECONDS,
+                        "no full sentence by %.0f s: saying the holding line, then the first full sentence",
+                        ACT_BY_SECONDS,
                     )
                     self._holding_line.emit(generation)
-                    deadline = None  # the holding line counts as starting: the answer plays whenever it's ready
-                    await spoken_part_waiter
+                    after_holding_line = True
+                    give_up_at = holding_at + HOLDING_ANSWER_SECONDS
+                    if not await self._wait_for_a_sentence(spoken_part_waiter, streaming, give_up_at):
+                        logger.info(
+                            "still no full sentence %.0f s after the holding line: giving up on this answer",
+                            HOLDING_ANSWER_SECONDS,
+                        )
+                        self._too_slow.emit(generation)
+                        return  # the stream is cancelled below; nothing is spoken or remembered
+                    if not spoken_part_waiter.done():
+                        cut_at = speak_cut("after the holding line")
 
             if cut_at is None:
                 if streaming.scene_start is None:
@@ -691,7 +750,13 @@ class CompanionController(QObject):
                 else:
                     first_words = clips[0].strip() if len(clips) > 1 else plan[0]
                     speech_task = asyncio.ensure_future(self._services.fetch_speech(first_words))
-                    if await self._wait_until_deadline(speech_task, deadline):
+                    # After the holding line, the voice gets only a short while; otherwise up to the deadline.
+                    voice_deadline = (
+                        self._monotonic() + HOLDING_VOICE_SECONDS
+                        if after_holding_line
+                        else question_ended_at + ACT_BY_SECONDS
+                    )
+                    if await self._wait_until_deadline(speech_task, voice_deadline):
                         try:
                             speech_audio = speech_task.result()
                         except asyncio.CancelledError:
@@ -705,8 +770,10 @@ class CompanionController(QObject):
                         speech_task.cancel()
                         windows_voice = True
                         logger.info(
-                            "answer cut off at %.0f s: the voice wasn't ready, the Windows voice says the answer",
-                            ANSWER_DEADLINE_SECONDS,
+                            "answer cut off %s: the voice wasn't ready, the Windows voice says the answer",
+                            f"{HOLDING_VOICE_SECONDS:.0f} s after the holding line"
+                            if after_holding_line
+                            else f"at {ACT_BY_SECONDS:.0f} s",
                         )
                 clip_text_lengths: tuple[int, ...] = ()
                 if speech_audio is not None and len(clips) > 1:
@@ -775,6 +842,19 @@ class CompanionController(QObject):
             await asyncio.wait({future}, timeout=min(remaining, DEADLINE_CHECK_SECONDS))
         return True
 
+    async def _wait_for_a_sentence(
+        self, spoken_part_waiter: asyncio.Future, streaming: _StreamingReply, give_up_at: float
+    ) -> bool:
+        """After the holding line: wait until the spoken part is complete or holds one full sentence (True), or
+        until `give_up_at` (monotonic) with neither (False). The clock is re-read every DEADLINE_CHECK_SECONDS."""
+        while not spoken_part_waiter.done():
+            if cut_point(streaming.text) > 0:
+                return True
+            if self._monotonic() >= give_up_at:
+                return False
+            await asyncio.wait({spoken_part_waiter}, timeout=DEADLINE_CHECK_SECONDS)
+        return True
+
     async def _run_typed_interaction(
         self, generation: int, text: str, screen_captures: tuple[ScreenCapture, ...], question_ended_at: float
     ) -> None:
@@ -823,18 +903,56 @@ class CompanionController(QObject):
 
     @Slot(int, float)
     def _on_reply_complete(self, generation: int, completed_at: float) -> None:
-        timing, self._answer_timing = self._answer_timing, None
-        question_ended_at = self._question_ended_at
-        if not self._is_current(generation) or timing is None or timing[0] != generation or question_ended_at is None:
+        timing = self._answer_timing
+        if self._is_current(generation) and timing is not None and timing.generation == generation:
+            timing.completed_at = completed_at
+            self._log_timing_when_known()
+
+    def _note_first_sound(self) -> None:
+        timing = self._answer_timing
+        if timing is not None and timing.generation == self._generation and timing.first_sound_at is None:
+            timing.first_sound_at = self._monotonic()
+            self._log_timing_when_known()
+
+    def _log_timing_when_known(self) -> None:
+        """Log the answer's timing as one line once its first sound and "reply complete" are both known."""
+        timing, question_ended_at = self._answer_timing, self._question_ended_at
+        if timing is None or timing.first_sound_at is None or timing.completed_at is None:
             return
-        _, spoken_part_at, audio_at, first_sound_at = timing
+        self._answer_timing = None
+        if question_ended_at is None:
+            return
+        requested_at = timing.requested_at
         logger.info(
-            "answer timing: spoken part %.1f s, audio %.1f s, first sound %.1f s, reply complete %.1f s",
-            (spoken_part_at if spoken_part_at is not None else first_sound_at) - question_ended_at,
-            (audio_at if audio_at is not None else first_sound_at) - question_ended_at,
-            first_sound_at - question_ended_at,
-            completed_at - question_ended_at,
+            "answer timing: spoken part %.1f s, audio %.1f s, playback requested %.1f s, first sound %.1f s, "
+            "reply complete %.1f s",
+            (timing.spoken_part_at if timing.spoken_part_at is not None else requested_at) - question_ended_at,
+            (timing.audio_at if timing.audio_at is not None else requested_at) - question_ended_at,
+            requested_at - question_ended_at,
+            timing.first_sound_at - question_ended_at,
+            timing.completed_at - question_ended_at,
         )
+
+    @Slot(int)
+    def _on_too_slow(self, generation: int) -> None:
+        """Still no full sentence long after the holding line: say TOO_SLOW_LINE in the Windows voice (or show it)
+        and end the answer. Nothing goes into the history."""
+        if not self._is_current(generation) or self.state is not CompanionState.PROCESSING:
+            return
+        if self._holding_generation == generation:
+            # Stop the holding line while still PROCESSING, so its "finished" doesn't end the notice below.
+            self._holding_generation = None
+            self._player.stop()
+        self._speaking_reply = None
+        speak_text = getattr(self._player, "speak_text", None)
+        if speak_text is None:
+            self._set_state(CompanionState.IDLE)
+            self.notice.emit(TOO_SLOW_LINE)
+            return
+        self._fallback_text = TOO_SLOW_LINE  # shown if the Windows voice fails
+        self._heard_fraction = 0.0
+        self._set_state(CompanionState.RESPONDING)  # Esc stops it; "finished" ends it (with nothing to remember)
+        speak_text(TOO_SLOW_LINE)
 
     @Slot(int)
     def _on_holding_line(self, generation: int) -> None:
@@ -860,8 +978,9 @@ class CompanionController(QObject):
             # reports for it must not end (and save) the answer that starts below.
             self._holding_generation = None
             self._player.stop()
-        # "First sound" is now: playback (or, with no voice, the answer shown as text) starts in this call.
-        self._answer_timing = (reply.generation, reply.spoken_part_at, reply.audio_at, self._monotonic())
+        # Playback (or, with no voice, the answer shown as text) is asked for in this call; the player's `started`
+        # (handle_playback_started) is the real first sound.
+        self._answer_timing = _AnswerTiming(reply.generation, reply.spoken_part_at, reply.audio_at, self._monotonic())
         self.reply_text_changed.emit(reply.spoken_text)
         speak_text = getattr(self._player, "speak_text", None)
         # No Kokoro/ElevenLabs audio because of a voice error, or because the deadline came first: the Windows voice
@@ -874,6 +993,7 @@ class CompanionController(QObject):
         if reply.point_target is not None:
             self.point_requested.emit(reply.point_target)
         if not has_voice:
+            self._answer_timing.first_sound_at = self._answer_timing.requested_at  # shown now
             if reply.remember:  # shown as text in full, so it counts as heard
                 self.history.add(reply.transcript, reply.remembered_text)
             self._set_state(CompanionState.IDLE)

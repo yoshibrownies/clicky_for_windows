@@ -1022,10 +1022,11 @@ def test_answer_timing_is_logged(qt_app, runner, caplog):
     controller.handle_push_to_talk_pressed()
     controller.handle_push_to_talk_released()
     wait_until(lambda: player.played)
+    controller.handle_playback_started()  # VoiceOutput's `started`, wired in app.py
     runner.call_soon(services.release.set)
     pattern = re.compile(
-        r"^answer timing: spoken part (\d+\.\d) s, audio (\d+\.\d) s, first sound (\d+\.\d) s, "
-        r"reply complete (\d+\.\d) s$"
+        r"^answer timing: spoken part (\d+\.\d) s, audio (\d+\.\d) s, playback requested (\d+\.\d) s, "
+        r"first sound (\d+\.\d) s, reply complete (\d+\.\d) s$"
     )
 
     def timing_lines():
@@ -1036,8 +1037,8 @@ def test_answer_timing_is_logged(qt_app, runner, caplog):
     QCoreApplication.processEvents()
     lines = timing_lines()
     assert len(lines) == 1
-    spoken_part, audio, first_sound, complete = (float(value) for value in lines[0].groups())
-    assert spoken_part <= audio <= first_sound <= complete
+    spoken_part, audio, requested, first_sound, complete = (float(value) for value in lines[0].groups())
+    assert spoken_part <= audio <= requested <= first_sound <= complete
 
 
 # ---------- never more than 15 seconds ----------
@@ -1255,6 +1256,264 @@ def test_a_typed_question_has_the_same_deadline(qt_app, runner):
     assert player.spoken_texts == ["Yes."]
     runner.call_soon(services.release.set)
     wait_until(lambda: runner.in_flight_count == 0)
+
+
+def test_every_deadline_decision_is_made_a_second_early(qt_app, runner):
+    from clicky.controller import ACT_BY_SECONDS, ANSWER_DEADLINE_SECONDS
+
+    assert ACT_BY_SECONDS == ANSWER_DEADLINE_SECONDS - 1.0
+    services = WaitingGatedServices(reply_chunks=("One. Two three",), late_chunks=(" four.",))
+    controller, player, clock, _, plans = clocked_controller(runner, services)
+    ask(controller)
+    wait_until(lambda: services.holding)
+    clock.now = ACT_BY_SECONDS - 0.1
+    time.sleep(0.3)
+    QCoreApplication.processEvents()
+    assert plans == []
+    clock.now = ACT_BY_SECONDS + 0.05  # 14.05 s: before the 15 s limit, Clicky has already acted
+    wait_until(lambda: plans)
+    assert player.spoken_texts == ["One."]
+    runner.call_soon(services.release.set)
+    wait_until(lambda: runner.in_flight_count == 0)
+
+
+def test_slow_voice_falls_back_a_second_early_too(qt_app, runner):
+    from clicky.controller import ACT_BY_SECONDS
+
+    services = WaitingGatedServices(
+        reply_chunks=("Click save. ", '<scene name="a">'), late_chunks=("{}</scene>",), speech_gate=True
+    )
+    controller, player, clock, _, plans = clocked_controller(runner, services)
+    ask(controller)
+    wait_until(lambda: services.spoken)
+    clock.now = ACT_BY_SECONDS + 0.05
+    wait_until(lambda: plans)
+    assert player.spoken_texts == ["Click save."]
+    runner.call_soon(services.speech_release.set)
+    runner.call_soon(services.release.set)
+    wait_until(lambda: runner.in_flight_count == 0)
+
+
+class StagedStreamServices(FakeServices):
+    """Streams `stages` (tuples of chunks); before each stage after the first it waits for its gate (set from the
+    test via the runner). `held_at` is the last stage the controller has read in full. With `speech_gate`, the voice
+    waits for `speech_release`."""
+
+    def __init__(self, stages, speech_gate=False, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.stages = stages
+        self.gates = [asyncio.Event() for _ in stages[1:]]
+        self.speech_release = asyncio.Event() if speech_gate else None
+        self.held_at = -1
+        self.finished = False
+
+    async def stream_reply(self, request_body):
+        self.request_bodies.append(request_body)
+        for index, chunks in enumerate(self.stages):
+            if index:
+                await self.gates[index - 1].wait()
+            for chunk in chunks:
+                yield TextDelta(chunk)
+            self.held_at = index  # resumed only once the controller asked for more: this stage was read
+        self.finished = True
+        yield StreamFinished(self.stop_reason)
+
+    async def fetch_speech(self, text):
+        self.spoken.append(text)
+        if self.speech_release is not None:
+            await self.speech_release.wait()
+        return b"mp3"
+
+
+def say_holding_line(runner, services, player=None):
+    from clicky.controller import ACT_BY_SECONDS
+
+    controller, player, clock, notices, plans = clocked_controller(runner, services, player=player)
+    ask(controller)
+    wait_until(lambda: services.held_at == 0)
+    clock.now = ACT_BY_SECONDS + 0.1
+    return controller, player, clock, notices, plans
+
+
+def test_after_the_holding_line_the_first_full_sentence_is_spoken_at_once(qt_app, runner):
+    from clicky.controller import HOLDING_LINE
+
+    services = StagedStreamServices([("One two",), (" three. four",), (" five.",)])
+    controller, player, clock, notices, plans = say_holding_line(runner, services)
+    wait_until(lambda: player.spoken_texts)
+    assert player.spoken_texts == [HOLDING_LINE] and plans == []
+    runner.call_soon(services.gates[0].set)  # one full sentence now, the rest still streaming
+    wait_until(lambda: plans)
+    assert plans[0].spoken_text == "One two three."
+    assert player.spoken_texts == [HOLDING_LINE, "One two three."] and services.spoken == []
+    assert controller.state is CompanionState.RESPONDING
+    runner.call_soon(services.gates[1].set)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    assert len(plans) == 1 and notices == []
+    controller.handle_playback_finished()
+    remembered = controller.history.as_messages()[-1]["content"]
+    assert remembered.startswith("One two three.") and "four" not in remembered
+
+
+def test_no_sentence_10_s_after_the_holding_line_gives_up_cleanly(qt_app, runner):
+    from clicky.controller import ACT_BY_SECONDS, HOLDING_ANSWER_SECONDS, HOLDING_LINE, TOO_SLOW_LINE
+
+    assert HOLDING_ANSWER_SECONDS == 10.0
+    services = StagedStreamServices([("One two",), (" three.",)])
+    controller, player, clock, notices, plans = say_holding_line(runner, services)
+    wait_until(lambda: player.spoken_texts)
+    clock.now = ACT_BY_SECONDS + 0.1 + HOLDING_ANSWER_SECONDS - 0.5
+    time.sleep(0.3)
+    QCoreApplication.processEvents()
+    assert player.spoken_texts == [HOLDING_LINE]  # not yet
+    clock.now = ACT_BY_SECONDS + 0.2 + HOLDING_ANSWER_SECONDS
+    wait_until(lambda: len(player.spoken_texts) == 2)
+    assert player.spoken_texts == [HOLDING_LINE, TOO_SLOW_LINE] and plans == []
+    wait_until(lambda: runner.in_flight_count == 0)  # the answer is dropped: the stream is not waited for
+    assert not services.finished
+    controller.handle_playback_finished()
+    assert controller.state is CompanionState.IDLE and len(controller.history) == 0 and notices == []
+
+
+def test_giving_up_with_no_voice_at_all_shows_the_notice(qt_app, runner):
+    from clicky.controller import ACT_BY_SECONDS, HOLDING_ANSWER_SECONDS, HOLDING_LINE, TOO_SLOW_LINE
+
+    services = StagedStreamServices([("One two",), (" three.",)])
+    controller, player, clock, notices, plans = say_holding_line(runner, services, player=FakePlayer())
+    wait_until(lambda: notices)
+    assert notices == [HOLDING_LINE] and controller.state is CompanionState.PROCESSING
+    clock.now = ACT_BY_SECONDS + 0.2 + HOLDING_ANSWER_SECONDS
+    wait_until(lambda: len(notices) == 2)
+    assert notices == [HOLDING_LINE, TOO_SLOW_LINE] and controller.state is CompanionState.IDLE
+    assert len(controller.history) == 0 and plans == []
+    wait_until(lambda: runner.in_flight_count == 0)
+
+
+class FailingWindowsVoicePlayer(SpeakingPlayer):
+    """Like VoiceOutput with no Windows voice installed: speak_text reports `failed` at once, never "finished"."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_failed = None
+
+    def speak_text(self, text: str) -> None:
+        super().speak_text(text)
+        self.on_failed("no windows voice is available")
+
+
+def test_holding_line_is_shown_when_the_windows_voice_fails(qt_app, runner):
+    from clicky.controller import HOLDING_LINE
+
+    services = StagedStreamServices([("One two",), (" three.",)])
+    player = FailingWindowsVoicePlayer()
+    controller, player, clock, notices, plans = clocked_controller(runner, services, player=player)
+    player.on_failed = controller.handle_voice_failed
+    from clicky.controller import ACT_BY_SECONDS
+
+    ask(controller)
+    wait_until(lambda: services.held_at == 0)
+    clock.now = ACT_BY_SECONDS + 0.1
+    wait_until(lambda: notices)
+    assert notices == [HOLDING_LINE] and controller.state is CompanionState.PROCESSING
+    runner.call_soon(services.gates[0].set)
+    wait_until(lambda: player.played)
+    assert plans[0].spoken_text == "One two three." and controller.state is CompanionState.RESPONDING
+
+
+def test_giving_up_when_the_windows_voice_fails_shows_the_notice(qt_app, runner):
+    from clicky.controller import ACT_BY_SECONDS, HOLDING_ANSWER_SECONDS, TOO_SLOW_LINE
+
+    services = StagedStreamServices([("One two",), (" three.",)])
+    player = FailingWindowsVoicePlayer()
+    controller, player, clock, notices, plans = clocked_controller(runner, services, player=player)
+    player.on_failed = controller.handle_voice_failed
+    ask(controller)
+    wait_until(lambda: services.held_at == 0)
+    clock.now = ACT_BY_SECONDS + 0.1
+    wait_until(lambda: notices)
+    clock.now = ACT_BY_SECONDS + 0.2 + HOLDING_ANSWER_SECONDS
+    wait_until(lambda: len(notices) == 2)
+    assert notices[-1] == TOO_SLOW_LINE and controller.state is CompanionState.IDLE
+    assert len(controller.history) == 0
+
+
+def test_the_voice_after_the_holding_line_gets_only_3_s(qt_app, runner):
+    from clicky.controller import ACT_BY_SECONDS, HOLDING_LINE, HOLDING_VOICE_SECONDS
+
+    assert HOLDING_VOICE_SECONDS == 3.0
+    services = StagedStreamServices([("One two",), (" three. ", '<scene name="a">'), ("{}</scene>",)], speech_gate=True)
+    controller, player, clock, notices, plans = say_holding_line(runner, services)
+    wait_until(lambda: player.spoken_texts)
+    runner.call_soon(services.gates[0].set)  # the whole spoken part arrives: its voice is asked for
+    wait_until(lambda: services.spoken)
+    clock.now = ACT_BY_SECONDS + 0.1 + HOLDING_VOICE_SECONDS - 0.5
+    time.sleep(0.3)
+    QCoreApplication.processEvents()
+    assert plans == []
+    clock.now = ACT_BY_SECONDS + 0.2 + HOLDING_VOICE_SECONDS
+    wait_until(lambda: plans)
+    assert plans[0].spoken_text == "One two three." and player.played == []
+    assert player.spoken_texts == [HOLDING_LINE, "One two three."]
+    runner.call_soon(services.speech_release.set)
+    runner.call_soon(services.gates[1].set)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    assert player.played == []
+
+
+def test_first_sound_is_logged_when_the_player_really_starts(qt_app, runner, caplog):
+    import re
+
+    caplog.set_level("INFO", logger="clicky.controller")
+    services = StagedStreamServices([('hi [ANIMATE:a] there <scene name="a">',), (LATE_SCENE_JSON, "</scene>")])
+    controller, player, clock, _, plans = clocked_controller(runner, services)
+    ask(controller)
+    clock.now = 2.0
+    wait_until(lambda: player.played)
+    clock.now = 2.4
+    controller.handle_playback_started()
+    clock.now = 5.0
+    runner.call_soon(services.gates[0].set)
+    pattern = re.compile(
+        r"^answer timing: spoken part (\d+\.\d) s, audio (\d+\.\d) s, playback requested (\d+\.\d) s, "
+        r"first sound (\d+\.\d) s, reply complete (\d+\.\d) s$"
+    )
+
+    def timing_lines():
+        return [match for record in caplog.records if (match := pattern.match(record.getMessage()))]
+
+    wait_until(timing_lines)
+    assert [float(value) for value in timing_lines()[0].groups()[2:]] == [2.0, 2.4, 5.0]
+
+
+def test_first_sound_after_the_reply_completed_is_still_logged(qt_app, runner, caplog):
+    caplog.set_level("INFO", logger="clicky.controller")
+    services = FakeServices()
+    controller, player, clock, _, plans = clocked_controller(runner, services)
+    ask(controller)
+    clock.now = 1.0
+    wait_until(lambda: player.played)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    assert not [r for r in caplog.records if r.getMessage().startswith("answer timing")]  # waits for the sound
+    clock.now = 1.5
+    controller.handle_playback_started()
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("answer timing")]
+    assert len(lines) == 1 and "first sound 1.5 s" in lines[0]
+
+
+def test_the_holding_line_starting_is_not_the_first_sound(qt_app, runner, caplog):
+    caplog.set_level("INFO", logger="clicky.controller")
+    services = StagedStreamServices([("One two",), (" three.",)])
+    controller, player, clock, _, plans = say_holding_line(runner, services)
+    wait_until(lambda: player.spoken_texts)
+    controller.handle_playback_started()  # the holding line started
+    runner.call_soon(services.gates[0].set)
+    wait_until(lambda: player.played)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    assert not [r for r in caplog.records if r.getMessage().startswith("answer timing")]
 
 
 def test_last_sentence_end_ignores_full_stops_inside_tags():

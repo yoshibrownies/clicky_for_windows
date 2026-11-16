@@ -725,3 +725,40 @@ def test_a_failing_stroke_is_logged_once(qt_app, monkeypatch, caplog):
         assert len(failures) == 1  # once for the block, not every frame
     finally:
         card.close()
+
+
+def test_pending_animation_reserves_but_does_not_hold_the_queue(qt_app):
+    card = make_card()
+    try:
+        card.add_note("first")
+        card.reserve_animation("roll")
+        card.add_note("after")
+        placeholder, after = card._blocks[1], card._blocks[2]
+        assert placeholder.kind == "pending" and after.starts_at <= placeholder.starts_at + 0.01
+    finally:
+        card.discard()
+
+
+def test_scene_arriving_fills_its_slot(qt_app):
+    card = make_card()
+    try:
+        card.reserve_animation("roll")
+        card.add_note("after")
+        assert card.fill_animation("roll", tiny_scene()) is True
+        assert card._blocks[0].kind == "animation" and card._blocks[0].scene is not None
+        assert card.fill_animation("roll", tiny_scene()) is False
+        assert "ball" in [text for _, text in card.items()]  # rings on its labels now resolve
+    finally:
+        card.discard()
+
+
+def test_unfilled_placeholder_is_dropped_and_the_gap_closes(qt_app):
+    card = make_card()
+    try:
+        card.reserve_animation("roll")
+        card.add_note("after")
+        before = card._blocks_height()
+        card.drop_pending(time.monotonic() + 1)
+        assert [b.kind for b in card._blocks] == ["note"] and card._blocks_height() < before
+    finally:
+        card.discard()

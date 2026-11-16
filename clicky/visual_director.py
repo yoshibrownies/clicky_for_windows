@@ -12,11 +12,13 @@ from collections.abc import Callable
 
 from PySide6.QtCore import QObject, QTimer
 
+from clicky.scene import parse_scene
 from clicky.timeline import VisualTimeline, estimated_duration_seconds
 
 logger = logging.getLogger(__name__)
 
 FALLBACK_TICK_MS = 40
+PENDING_SCENE_GRACE_SECONDS = 2.0  # a scene still missing this long after speech ends is given up on
 
 
 class VisualDirector(QObject):
@@ -32,6 +34,8 @@ class VisualDirector(QObject):
         animate: Callable[[str], None] | None = None,
         card_text: Callable[[str, str], None] | None = None,
         card_event: Callable[[object], None] | None = None,
+        fill_scene: Callable[[str, object], bool] | None = None,
+        drop_pending: Callable[[float], None] | None = None,
         followups: Callable[[list[str]], None] | None = None,
         estimate_duration: Callable[[str], float] = estimated_duration_seconds,
         parent: QObject | None = None,
@@ -41,6 +45,12 @@ class VisualDirector(QObject):
         self._animate = animate or (lambda scene_text: None)
         self._card_text = card_text or (lambda kind, text: None)
         self._card_event = card_event or (lambda event: None)
+        self._fill_scene = fill_scene or (lambda name, scene: False)
+        self._drop_pending = drop_pending or (lambda after: None)
+        self._reserved: set[str] = set()  # scene names whose slot this reply has reserved
+        self._grace_timer = QTimer(self)
+        self._grace_timer.setSingleShot(True)
+        self._grace_timer.timeout.connect(self._on_grace_over)
         self._followups = followups or (lambda options: None)
         self._pending_followups: list[str] = []
         self._note = note
@@ -62,6 +72,8 @@ class VisualDirector(QObject):
     def start(self, plan) -> None:
         """Begin a new reply's visuals. `plan` is a controller.VisualPlan."""
         self._stop_timer()
+        self._grace_timer.stop()
+        self._reserved = set()
         self._clear()
         # Follow-up questions aren't timed: they're offered once the answer is over.
         self._pending_followups = [event.text for event in plan.events if event.kind == "followup"]
@@ -84,8 +96,29 @@ class VisualDirector(QObject):
     def cancel(self) -> None:
         """The reply was interrupted: forget its pending events without drawing them."""
         self._stop_timer()
+        self._grace_timer.stop()
         self._timeline = None
         self._pending_followups = []
+
+    def deliver_scene(self, name: str, scene_json: str) -> None:
+        """A scene block finished streaming: fill the slot its [ANIMATE:name] reserved (others are ignored)."""
+        if name not in self._reserved:
+            return
+        scene = parse_scene(scene_json)
+        if scene is None:
+            return
+        try:
+            if self._fill_scene(name, scene):
+                self._reserved.discard(name)
+        except Exception:
+            logger.exception("Filling the %s animation failed", name)
+
+    def _on_grace_over(self) -> None:
+        self._reserved = set()
+        try:
+            self._drop_pending(time.monotonic())
+        except Exception:
+            logger.exception("Dropping unfilled animation slots failed")
 
     def on_playback_finished(self) -> None:
         self._complete()
@@ -93,6 +126,8 @@ class VisualDirector(QObject):
     def on_state(self, state: str) -> None:
         if state == "listening":
             self._stop_timer()
+            self._grace_timer.stop()
+            self._reserved = set()
             self._timeline = None
             self._pending_followups = []
             self._clear()
@@ -106,6 +141,8 @@ class VisualDirector(QObject):
         for event in self._timeline.flush():
             self._dispatch(event)
         self._timeline = None
+        if self._reserved:
+            self._grace_timer.start(int(PENDING_SCENE_GRACE_SECONDS * 1000))
         followups, self._pending_followups = self._pending_followups, []
         if followups:
             try:
@@ -134,6 +171,9 @@ class VisualDirector(QObject):
                 self._card_event(event)
             elif event.kind in ("heading", "formula", "highlight"):
                 self._card_text(event.kind, event.text)
+            elif event.kind == "animate" and not event.text:
+                self._reserved.add(event.label)
+                self._card_event(event)
             elif event.kind == "animate":
                 self._animate(event.text)
             elif event.kind in self._sinks:

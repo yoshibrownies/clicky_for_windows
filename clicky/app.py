@@ -158,6 +158,8 @@ def route_card_event(cards, event) -> None:
             logger.info("Ignored a %s drawing tag that didn't parse", event.label)
         else:
             cards.play_animation(scene)
+    elif event.kind == "animate":
+        cards.reserve_animation(event.label)
     elif event.kind == "link":
         cards.link(event.text, event.box)
         if event.box is not None:
@@ -310,6 +312,8 @@ def main() -> int:
         animate=play_animation,
         card_text=add_card_text,
         card_event=card_event,
+        fill_scene=cards.fill_animation,
+        drop_pending=cards.drop_pending,
         followups=show_followups,
     )
 

@@ -1,3 +1,4 @@
+import time
 from unittest.mock import patch
 
 from PySide6.QtCore import QPoint, QRect, QSize
@@ -298,3 +299,19 @@ def test_stack_forwards_scrolling(qt_app):
     stack.add_note("a")
     stack.cards()[0].scrolled.emit()
     assert seen == [True]
+
+
+def test_stack_fills_and_drops_pending_animations_on_the_card_that_holds_them(qt_app):
+    from tests.test_lesson_card import tiny_scene
+
+    stack = make_stack()
+    stack.add_note("first")
+    stack.reserve_animation("roll")
+    stack.open_card("second")
+    stack.reserve_animation("spin")
+    first, second = stack.cards()[:2]
+    assert stack.fill_animation("roll", tiny_scene()) is True
+    assert first.content_blocks()[-1][0] == "animation"
+    stack.drop_pending(time.monotonic() + 1)
+    assert [kind for kind, _ in second.content_blocks()] == []
+    assert stack.fill_animation("spin", tiny_scene()) is False

@@ -405,8 +405,13 @@ def parse_visual_reply(response_text: str) -> VisualReply:
     for name, body, offset in pending:
         fraction = 0.0 if total_length == 0 else min(1.0, max(0.0, offset / total_length))
         if name == "ANIMATE":
-            scene_json = scenes.get(body.strip())
-            event = VisualEvent(kind="animate", fraction=fraction, text=scene_json) if scene_json else None
+            name_wanted = body.strip()
+            # No scene block yet: the scene is still on its way, so the card keeps a slot for it (text="").
+            event = (
+                VisualEvent(kind="animate", fraction=fraction, text=scenes.get(name_wanted, ""), label=name_wanted)
+                if name_wanted
+                else None
+            )
         else:
             event = _parse_tag(name, body, fraction)
         if event is None:

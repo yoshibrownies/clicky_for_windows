@@ -172,3 +172,51 @@ def test_director_routes_motion_events_to_the_card(qt_app):
     event = ScreenVisualEvent(kind="motion", fraction=0.0, text="a = 1, b = 2", label="compare")
     director.start(VisualPlan("hi", (event,), has_audio=True))
     assert seen == [event]
+
+
+def test_director_delivers_late_scenes_and_ignores_strangers(qt_app):
+    import json
+
+    reserved, filled, dropped = [], [], []
+    director = Sinks().make_director(
+        card_event=lambda event: reserved.append(event.label),
+        fill_scene=lambda name, scene: filled.append(name) or True,
+        drop_pending=dropped.append,
+    )
+    scene_json = json.dumps({"duration": 1, "objects": [{"type": "circle", "x": 1, "y": 1}]})
+    event = ScreenVisualEvent(kind="animate", fraction=0.0, text="", label="roll")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    assert reserved == ["roll"]
+    director.deliver_scene("other", scene_json)
+    director.deliver_scene("roll", scene_json)
+    assert filled == ["roll"]
+    director.deliver_scene("roll", scene_json)  # already filled
+    assert filled == ["roll"]
+
+
+def test_unfilled_slot_is_dropped_a_grace_period_after_playback_finishes(qt_app, monkeypatch):
+    import clicky.visual_director as module
+
+    monkeypatch.setattr(module, "PENDING_SCENE_GRACE_SECONDS", 0.05)
+    dropped = []
+    director = Sinks().make_director(drop_pending=dropped.append)
+    event = ScreenVisualEvent(kind="animate", fraction=0.0, text="", label="roll")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    director.on_playback_finished()
+    assert dropped == []  # not at once
+    pump_until(lambda: bool(dropped))
+    assert len(dropped) == 1
+
+
+def test_start_cancels_the_grace_timer(qt_app, monkeypatch):
+    import clicky.visual_director as module
+
+    monkeypatch.setattr(module, "PENDING_SCENE_GRACE_SECONDS", 0.05)
+    dropped = []
+    director = Sinks().make_director(drop_pending=dropped.append)
+    event = ScreenVisualEvent(kind="animate", fraction=0.0, text="", label="roll")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    director.on_playback_finished()
+    director.start(VisualPlan("again", (), has_audio=True))
+    pump_until(lambda: bool(dropped), timeout=0.3)
+    assert dropped == []

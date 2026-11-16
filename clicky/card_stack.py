@@ -186,6 +186,20 @@ class CardStack(QObject):
     def play_animation(self, scene) -> None:
         self._join_queue(self._current()).play_animation(scene)
 
+    def reserve_animation(self, name: str) -> None:
+        self._join_queue(self._current()).reserve_animation(name)
+
+    def fill_animation(self, name: str, scene) -> bool:
+        """Fill the newest slot kept for `name`, on whichever card holds it."""
+        for card in reversed(self._in_use_cards()):
+            if card.has_pending(name) and card.fill_animation(name, scene):
+                return True
+        return False
+
+    def drop_pending(self, after: float) -> None:
+        for card in self._in_use_cards():
+            card.drop_pending(after)
+
     def highlight(self, label: str) -> None:
         self._current().highlight(label)
 

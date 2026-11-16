@@ -141,14 +141,21 @@ def test_scene_block_can_come_before_the_marker_and_json_brackets_are_fine():
     assert reply.events[0].kind == "animate" and reply.events[0].text == scene
 
 
-def test_marker_without_a_block_is_dropped_and_several_animations_play_in_order():
+def test_marker_without_a_block_is_pending_and_several_animations_play_in_order():
     reply = parse_visual_reply(
         f'one [ANIMATE:a] two [ANIMATE:missing] three [ANIMATE:b] <scene name="a">{SCENE_JSON}</scene>'
         f'<scene name="b">{SCENE_JSON}</scene>'
     )
-    assert [event.kind for event in reply.events] == ["animate", "animate"]
+    assert [event.kind for event in reply.events] == ["animate", "animate", "animate"]
+    assert [event.label for event in reply.events] == ["a", "missing", "b"]
+    assert [bool(event.text) for event in reply.events] == [True, False, True]
     assert reply.events[0].fraction < reply.events[1].fraction
     assert reply.spoken_text == "one two three"
+
+
+def test_marker_whose_scene_has_not_arrived_yet_is_a_pending_animation():
+    reply = parse_visual_reply("see [ANIMATE:roll] go")
+    assert [(e.kind, e.label, e.text) for e in reply.events] == [("animate", "roll", "")]
 
 
 def test_animations_beyond_the_limit_are_dropped():
@@ -164,7 +171,7 @@ def test_animations_beyond_the_limit_are_dropped():
 def test_unfinished_scene_block_is_never_spoken():
     reply = parse_visual_reply('look [ANIMATE:a] here. <scene name="a">{"objects": [{"type": ')
     assert reply.spoken_text == "look here."
-    assert reply.events == ()
+    assert [(e.kind, e.text) for e in reply.events] == [("animate", "")]  # still pending: the scene never finished
 
 
 def test_visible_text_hides_scene_blocks_while_streaming():

@@ -517,6 +517,40 @@ class LessonCard(QWidget):
         block = _Block("diagram", spec, self._next_start(), reveal, height, [], diagram=diagram, diagram_layout=layout)
         self._append(block)
 
+    def reserve_animation(self, name: str) -> None:
+        """Keep a slot for a scene still on its way: it takes room, but never delays what is written after it."""
+        if not self._accepting:
+            return
+        self._append(_Block("pending", name, self._next_start(), 0.0, ANIMATION_BLOCK_HEIGHT, []))
+
+    def has_pending(self, name: str) -> bool:
+        return any(block.kind == "pending" and block.text == name for block in self._blocks)
+
+    def fill_animation(self, name: str, scene: Scene | None) -> bool:
+        """The scene arrived: the newest slot kept for `name` becomes an animation that starts now."""
+        if scene is None:
+            return False
+        for block in reversed(self._blocks):
+            if block.kind == "pending" and block.text == name:
+                now = time.monotonic()
+                block.kind, block.text, block.scene = "animation", scene.title, scene
+                block.starts_at, block.reveal_seconds = now, ANIMATION_REVEAL_SECONDS
+                if self._fade_at is not None and now < self._fade_at:
+                    play_end = now + max(ANIMATION_REVEAL_SECONDS, scene.duration)
+                    self._fade_at = max(self._fade_at, play_end + self._linger_seconds)
+                self._timer.start(FRAME_INTERVAL_MS)
+                self.update()
+                return True
+        return False
+
+    def drop_pending(self, after: float) -> None:
+        """Remove slots still unfilled at time `after` (monotonic); the card's content closes up."""
+        kept = [block for block in self._blocks if not (block.kind == "pending" and block.starts_at <= after)]
+        if len(kept) != len(self._blocks):
+            self._blocks = kept
+            self._note_scroll(time.monotonic())
+            self.update()
+
     def play_animation(self, scene: Scene | None) -> None:
         if not self._accepting or scene is None:
             return
@@ -1071,6 +1105,10 @@ class LessonCard(QWidget):
                     self._paint_diagram(painter, block, top, now)
                 elif block.kind == "animation":
                     self._paint_animation(painter, block, top, now)
+                elif block.kind == "pending":
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(255, 255, 255, 60))
+                    painter.drawRoundedRect(self._animation_area(top), 12, 12)
             except Exception:  # one bad block must never take the card (or the app) down
                 logger.exception("Painting a %s block failed", block.kind)
         self._paint_rings(painter, now)

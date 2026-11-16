@@ -753,19 +753,9 @@ def test_the_voice_is_fetched_while_scene_blocks_are_still_streaming(qt_app, run
     controller.handle_push_to_talk_pressed()
     controller.handle_push_to_talk_released()
     wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    wait_until(lambda: "stream finished" in services.order)
     assert services.order == ["speech requested", "stream finished"]
     assert services.spoken == ["watch this. it grows."]  # fetched once, with the final words
-    assert player.played == [b"mp3"]
-
-
-def test_words_after_a_scene_block_get_the_voice_refetched(qt_app, runner):
-    scene = '<scene name="a">{"duration": 3, "objects": [{"type": "circle", "x": 1, "y": 1}]}</scene>'
-    services = FakeServices(reply_chunks=("first part. [ANIMATE:a] ", scene, " and a late sentence."))
-    controller, player, _, _ = make_controller(runner, services)
-    controller.handle_push_to_talk_pressed()
-    controller.handle_push_to_talk_released()
-    wait_until(lambda: controller.state is CompanionState.RESPONDING)
-    assert services.spoken[-1] == "first part. and a late sentence."
     assert player.played == [b"mp3"]
 
 
@@ -902,3 +892,149 @@ def test_step_ring_card_pass_through_with_label():
         ("ring", "a", ""),
         ("card", "x", "wide"),
     ]
+
+
+# ---------- playback starts once the spoken part is ready ----------
+
+LATE_SCENE_JSON = (
+    '{"duration": 3, "world": {"x": [0, 1], "y": [0, 1]}, "objects": [{"type": "circle", "x": 0.5, "y": 0.5}]}'
+)
+
+
+class GatedStreamServices(FakeServices):
+    """Yields `reply_chunks`, then waits for `release` (set from the test via the runner) before `late_chunks`."""
+
+    def __init__(self, late_chunks=(), speech_gate=False, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.late_chunks = late_chunks
+        self.release = asyncio.Event()
+        self.speech_release = asyncio.Event() if speech_gate else None
+        self.finished = False
+
+    async def stream_reply(self, request_body):
+        self.request_bodies.append(request_body)
+        for chunk in self.reply_chunks:
+            yield TextDelta(chunk)
+        await self.release.wait()
+        for chunk in self.late_chunks:
+            yield TextDelta(chunk)
+        self.finished = True
+        yield StreamFinished(self.stop_reason)
+
+    async def fetch_speech(self, text):
+        self.spoken.append(text)
+        if self.speech_release is not None:
+            await self.speech_release.wait()
+        return b"mp3"
+
+
+def record_plans_and_scenes(controller):
+    plans, scenes = [], []
+    controller.visuals_ready.connect(plans.append)
+    controller.scene_arrived.connect(lambda name, scene_json: scenes.append((name, scene_json)))
+    return plans, scenes
+
+
+def test_reply_is_emitted_before_scene_blocks_finish_streaming(qt_app, runner):
+    services = GatedStreamServices(
+        reply_chunks=('hi [ANIMATE:a] there <scene name="a">{',), late_chunks=(LATE_SCENE_JSON[1:], "</scene>")
+    )
+    controller, player, _, _ = make_controller(runner, services)
+    plans, scenes = record_plans_and_scenes(controller)
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: plans)
+    assert not services.finished  # still streaming the scene
+    assert player.played == [b"mp3"]
+    assert services.spoken == ["hi there"]
+    animate = [event for event in plans[0].events if event.kind == "animate"]
+    assert [(event.label, event.text) for event in animate] == [("a", "")]
+    assert scenes == []
+
+    runner.call_soon(services.release.set)
+    wait_until(lambda: scenes)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    assert scenes == [("a", LATE_SCENE_JSON)]
+
+
+def test_late_scenes_from_an_interrupted_answer_are_ignored(qt_app, runner):
+    services = GatedStreamServices(
+        reply_chunks=('hi [ANIMATE:a] there <scene name="a">',), late_chunks=(LATE_SCENE_JSON, "</scene>")
+    )
+    controller, player, _, _ = make_controller(runner, services)
+    plans, scenes = record_plans_and_scenes(controller)
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: plans)
+    controller.handle_push_to_talk_pressed()  # talk over it
+    runner.call_soon(services.release.set)
+    controller.handle_push_to_talk_cancelled()
+    wait_until(lambda: runner.in_flight_count == 0)
+    for _ in range(20):
+        QCoreApplication.processEvents()
+        time.sleep(0.005)
+    assert scenes == []
+
+
+def test_scenes_complete_before_the_reply_stay_in_the_plan(qt_app, runner):
+    services = GatedStreamServices(
+        reply_chunks=("hi [ANIMATE:a] there ", f'<scene name="a">{LATE_SCENE_JSON}</scene>', ' <scene name="b">'),
+        late_chunks=("{}</scene>",),
+        speech_gate=True,
+    )
+    controller, player, _, _ = make_controller(runner, services)
+    plans, scenes = record_plans_and_scenes(controller)
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: services.spoken)
+    runner.call_soon(services.speech_release.set)  # the voice is ready after scene "a" finished streaming
+    wait_until(lambda: plans)
+    animate = [event for event in plans[0].events if event.kind == "animate"]
+    assert [(event.label, event.text) for event in animate] == [("a", LATE_SCENE_JSON)]
+    runner.call_soon(services.release.set)
+    wait_until(lambda: scenes)
+    assert scenes == [("b", "{}")]  # "a" is not sent again
+
+
+def test_words_after_the_first_scene_block_are_not_spoken(qt_app, runner):
+    scene = '<scene name="a">{"duration": 3, "objects": [{"type": "circle", "x": 1, "y": 1}]}</scene>'
+    services = FakeServices(reply_chunks=("first part. [ANIMATE:a] ", scene, " and a late sentence."))
+    controller, player, _, _ = make_controller(runner, services)
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    wait_until(lambda: runner.in_flight_count == 0)
+    assert services.spoken == ["first part."]
+    assert player.played == [b"mp3"]
+    controller.handle_playback_finished()
+    assert "late sentence" not in controller.history.as_messages()[-1]["content"]
+
+
+def test_answer_timing_is_logged(qt_app, runner, caplog):
+    import re
+
+    caplog.set_level("INFO", logger="clicky.controller")
+    services = GatedStreamServices(
+        reply_chunks=('hi [ANIMATE:a] there <scene name="a">',), late_chunks=(LATE_SCENE_JSON, "</scene>")
+    )
+    controller, player, _, _ = make_controller(runner, services)
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: player.played)
+    runner.call_soon(services.release.set)
+    pattern = re.compile(
+        r"^answer timing: spoken part (\d+\.\d) s, audio (\d+\.\d) s, first sound (\d+\.\d) s, "
+        r"reply complete (\d+\.\d) s$"
+    )
+
+    def timing_lines():
+        return [match for record in caplog.records if (match := pattern.match(record.getMessage()))]
+
+    wait_until(timing_lines)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    lines = timing_lines()
+    assert len(lines) == 1
+    spoken_part, audio, first_sound, complete = (float(value) for value in lines[0].groups())
+    assert spoken_part <= audio <= first_sound <= complete

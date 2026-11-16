@@ -335,6 +335,7 @@ def main() -> int:
 
     # Underlines, circles and the lesson card, timed to the speech.
     controller.visuals_ready.connect(visual_director.start)
+    controller.scene_arrived.connect(visual_director.deliver_scene)  # scene blocks that finish after speech starts
     controller.interrupted.connect(visual_director.cancel)
     controller.state_changed.connect(visual_director.on_state)
     player.progress.connect(visual_director.on_progress)

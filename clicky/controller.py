@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import dataclasses
 import logging
+import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -104,6 +106,28 @@ class CompanionReply:
     transcript: str = ""
     remembered_text: str = ""  # the reply for the history: tags kept, scene JSON left out
     remember: bool = False
+    spoken_part_at: float | None = None  # monotonic time the spoken part was complete (for the timing log)
+    audio_at: float | None = None  # monotonic time the voice was ready (or failed)
+
+
+@dataclass
+class _StreamingReply:
+    """A model reply as it streams in. Touched only on the asyncio thread."""
+
+    text: str = ""
+    stop_reason: str | None = None
+    scene_start: int | None = None  # where the first <scene begins: the spoken part ends there
+    delivered_scenes: set[str] | None = None  # scene names already sent; None until the reply has been emitted
+
+    @property
+    def spoken_part(self) -> str:
+        return self.text if self.scene_start is None else self.text[: self.scene_start]
+
+    def complete_scenes(self) -> dict[str, str]:
+        """name -> JSON of every complete scene block after the spoken part."""
+        if self.scene_start is None:
+            return {}
+        return extract_scene_blocks(self.text[self.scene_start :])[1]
 
 
 @dataclass(frozen=True)
@@ -226,9 +250,12 @@ class CompanionController(QObject):
     visuals_ready = Signal(object)  # VisualPlan: timed underlines, circles, notes, diagrams, points
     interrupted = Signal()  # the current reply was cut short: drop its pending visuals without showing them
     notice = Signal(str)  # short message shown in the bubble (errors, "didn't catch that")
+    scene_arrived = Signal(str, str)  # (name, scene JSON): a scene block that finished streaming after the reply
 
     # Internal: emitted from the asyncio thread, delivered on the GUI thread.
     _reply_ready = Signal(object)
+    _scene_streamed = Signal(int, str, str)  # generation, name, scene JSON
+    _reply_complete = Signal(int, float)  # generation, monotonic time the stream ended
     _interaction_failed = Signal(int, str)
     _nothing_heard = Signal(int)
     _processing_started = Signal(int)
@@ -245,6 +272,7 @@ class CompanionController(QObject):
         model: str,
         effort: str,
         history: ConversationHistory | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__()
         self._runner = runner
@@ -255,6 +283,7 @@ class CompanionController(QObject):
         self.model = model
         self.effort = effort
         self.history = history or ConversationHistory()
+        self._monotonic = monotonic
 
         self.state = CompanionState.IDLE
         self._generation = 0
@@ -268,8 +297,14 @@ class CompanionController(QObject):
         # speaks instead); other voice errors retry on the next answer.
         self._skip_elevenlabs = False
         self._fallback_text = ""  # what the Windows voice is saying, shown as text if it fails too
+        # When the question ended (push-to-talk released / typed question sent), on the monotonic clock.
+        self._question_ended_at: float | None = None
+        # (generation, spoken part, audio, first sound) waiting for "reply complete" to be logged as one line.
+        self._answer_timing: tuple[int, float | None, float | None, float] | None = None
 
         self._reply_ready.connect(self._on_reply_ready)
+        self._scene_streamed.connect(self._on_scene_streamed)
+        self._reply_complete.connect(self._on_reply_complete)
         self._interaction_failed.connect(self._on_interaction_failed)
         self._nothing_heard.connect(self._on_nothing_heard)
         self._processing_started.connect(self._on_processing_started)
@@ -315,6 +350,7 @@ class CompanionController(QObject):
         if self.state is not CompanionState.LISTENING or self._audio_queue is None:
             return
         self._stop_microphone()
+        self._question_ended_at = self._monotonic()
         # Screenshots are taken on the GUI thread at the moment the user stops talking.
         try:
             screen_captures = tuple(self._capture_screens())
@@ -332,6 +368,7 @@ class CompanionController(QObject):
         if not text:
             return
         self._abort_current_interaction()
+        self._question_ended_at = self._monotonic()
         self._generation += 1
         generation = self._generation
         self._set_state(CompanionState.PROCESSING)
@@ -429,7 +466,11 @@ class CompanionController(QObject):
                 await asyncio.shield(_cancel_quietly(session))
 
     async def _respond(self, generation: int, transcript: str, screen_captures: Sequence[ScreenCapture]) -> None:
-        """Ask the model, speak and show the answer. Shared by spoken and typed (follow-up chip) questions."""
+        """Ask the model, speak and show the answer. Shared by spoken and typed (follow-up chip) questions.
+
+        Speech comes before the <scene> blocks, so the spoken part is complete at the first "<scene" (or at the end
+        of the stream). The voice is fetched then and the reply played as soon as it is ready, while the scene
+        blocks keep streaming in; each one that completes after that goes out through `scene_arrived`."""
         build_request_body = build_openai_chat_request_body if is_openai_model(self.model) else build_chat_request_body
         request_body = build_request_body(
             model=self.model,
@@ -439,71 +480,107 @@ class CompanionController(QObject):
             screenshots=[(capture.jpeg_bytes, capture.label) for capture in screen_captures],
             user_transcript=transcript,
         )
-        reply_text = ""
-        stop_reason: str | None = None
-        # Speech comes before the <scene> blocks, so the voice is fetched as soon as the first block starts instead
-        # of after every animation's JSON has streamed in (several scenes would otherwise mean seconds of silence).
-        early_speech: asyncio.Task | None = None
-        early_text = ""
-        try:
-            async for stream_event in self._services.stream_reply(request_body):
-                if isinstance(stream_event, TextDelta):
-                    reply_text += stream_event.text
-                    if early_speech is None and not self._skip_elevenlabs and "<scene" in reply_text.lower():
-                        early_text = build_visual_plan(reply_text, screen_captures)[0]
-                        if early_text:
-                            early_speech = asyncio.ensure_future(self._services.fetch_speech(early_text))
-                elif isinstance(stream_event, StreamFinished):
-                    stop_reason = stream_event.stop_reason
-        except BaseException:
-            if early_speech is not None:
-                early_speech.cancel()
-            raise
+        streaming = _StreamingReply()
+        spoken_part_complete = asyncio.Event()
 
-        visual_events: tuple[ScreenVisualEvent, ...] = ()
-        if stop_reason == "refusal":
-            spoken_text, point_target = REFUSAL_SPOKEN_REPLY, None
-        else:
-            spoken_text, point_target, visual_events = build_visual_plan(reply_text, screen_captures)
-        if not spoken_text:
-            spoken_text = "here you go." if visual_events else "hmm, i don't have anything to say to that."
+        def send_new_scenes() -> None:
+            for name, scene_json in streaming.complete_scenes().items():
+                if name not in streaming.delivered_scenes:
+                    streaming.delivered_scenes.add(name)
+                    self._scene_streamed.emit(generation, name, scene_json)
 
-        speech_audio: bytes | None = None
-        speech_error: str | None = None
-        if early_speech is not None and early_text != spoken_text:
-            early_speech.cancel()  # the words changed after the first scene (or a refusal): fetch the real ones
-            early_speech = None
+        async def read_stream() -> None:
+            try:
+                async for stream_event in self._services.stream_reply(request_body):
+                    if isinstance(stream_event, TextDelta):
+                        streaming.text += stream_event.text
+                        if streaming.scene_start is None:
+                            scene_start = streaming.text.lower().find("<scene")
+                            if scene_start >= 0:
+                                streaming.scene_start = scene_start
+                                spoken_part_complete.set()
+                        if streaming.delivered_scenes is not None:
+                            send_new_scenes()
+                    elif isinstance(stream_event, StreamFinished):
+                        streaming.stop_reason = stream_event.stop_reason
+            finally:
+                spoken_part_complete.set()
+
+        reader = asyncio.ensure_future(read_stream())
         try:
-            if early_speech is not None:
-                speech_audio = await early_speech
-            elif self._skip_elevenlabs:
+            await spoken_part_complete.wait()
+            if streaming.scene_start is None:
+                await reader  # the spoken part ended with the stream; this re-raises a stream error
+            spoken_part_at = self._monotonic()
+            spoken_part = streaming.spoken_part
+
+            visual_events: tuple[ScreenVisualEvent, ...] = ()
+            if streaming.stop_reason == "refusal":
+                spoken_text, point_target = REFUSAL_SPOKEN_REPLY, None
+            else:
+                spoken_text, point_target, visual_events = build_visual_plan(spoken_part, screen_captures)
+            if not spoken_text:
+                spoken_text = "here you go." if visual_events else "hmm, i don't have anything to say to that."
+
+            # The voice is fetched once, with exactly these words (text after the first scene is never spoken),
+            # while the scene blocks go on streaming in the reader task.
+            speech_audio: bytes | None = None
+            speech_error: str | None = None
+            if self._skip_elevenlabs:
                 speech_error = ELEVENLABS_QUOTA_USED_UP
             else:
-                speech_audio = await self._services.fetch_speech(spoken_text)
-        except asyncio.CancelledError:
-            if early_speech is not None:
-                early_speech.cancel()
-            raise
-        except Exception as tts_error:
-            logger.warning("Text-to-speech failed: %s", tts_error)
-            speech_error = str(tts_error)
-            if QUOTA_EXCEEDED_CODE in speech_error:
-                self._skip_elevenlabs = True
-        # Remembered on the GUI thread once heard (see _remember_heard). The scene JSON is left out (it's big, and
-        # the [ANIMATE:name] tag already says an animation was shown).
-        self._reply_ready.emit(
-            CompanionReply(
-                generation,
-                spoken_text,
-                point_target,
-                speech_audio,
-                speech_error,
-                visual_events,
-                transcript=transcript,
-                remembered_text=extract_scene_blocks(reply_text)[0],
-                remember=stop_reason != "refusal",
+                try:
+                    speech_audio = await self._services.fetch_speech(spoken_text)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as tts_error:
+                    logger.warning("Text-to-speech failed: %s", tts_error)
+                    speech_error = str(tts_error)
+                    if QUOTA_EXCEEDED_CODE in speech_error:
+                        self._skip_elevenlabs = True
+            audio_at = self._monotonic()
+
+            # Scenes that finished streaming while the voice was being made go straight into the plan.
+            arrived_scenes = streaming.complete_scenes()
+            visual_events = tuple(
+                dataclasses.replace(event, text=arrived_scenes[event.label])
+                if event.kind == "animate" and not event.text and event.label in arrived_scenes
+                else event
+                for event in visual_events
             )
-        )
+            streaming.delivered_scenes = set(arrived_scenes)
+            # Remembered on the GUI thread once heard (see _remember_heard). The scene JSON is left out (it's big,
+            # and the [ANIMATE:name] tag already says an animation was shown).
+            self._reply_ready.emit(
+                CompanionReply(
+                    generation,
+                    spoken_text,
+                    point_target,
+                    speech_audio,
+                    speech_error,
+                    visual_events,
+                    transcript=transcript,
+                    remembered_text=extract_scene_blocks(spoken_part)[0],
+                    remember=streaming.stop_reason != "refusal",
+                    spoken_part_at=spoken_part_at,
+                    audio_at=audio_at,
+                )
+            )
+
+            try:
+                await reader  # the remaining scene blocks, each sent on as it completes
+            except asyncio.CancelledError:
+                raise
+            except Exception as stream_error:
+                logger.warning("The reply stream failed after the spoken part: %s", stream_error)
+            if streaming.scene_start is not None:
+                ignored_text = extract_scene_blocks(streaming.text[streaming.scene_start :])[0].strip()
+                if ignored_text:
+                    logger.debug("Ignoring text after the first scene block: %r", ignored_text[:200])
+            self._reply_complete.emit(generation, self._monotonic())
+        finally:
+            if not reader.done():
+                reader.cancel()
 
     async def _run_typed_interaction(
         self, generation: int, text: str, screen_captures: tuple[ScreenCapture, ...]
@@ -546,10 +623,32 @@ class CompanionController(QObject):
             self._set_state(CompanionState.IDLE)
             self.notice.emit(message)
 
+    @Slot(int, str, str)
+    def _on_scene_streamed(self, generation: int, name: str, scene_json: str) -> None:
+        if self._is_current(generation):
+            self.scene_arrived.emit(name, scene_json)
+
+    @Slot(int, float)
+    def _on_reply_complete(self, generation: int, completed_at: float) -> None:
+        timing, self._answer_timing = self._answer_timing, None
+        question_ended_at = self._question_ended_at
+        if not self._is_current(generation) or timing is None or timing[0] != generation or question_ended_at is None:
+            return
+        _, spoken_part_at, audio_at, first_sound_at = timing
+        logger.info(
+            "answer timing: spoken part %.1f s, audio %.1f s, first sound %.1f s, reply complete %.1f s",
+            (spoken_part_at if spoken_part_at is not None else first_sound_at) - question_ended_at,
+            (audio_at if audio_at is not None else first_sound_at) - question_ended_at,
+            first_sound_at - question_ended_at,
+            completed_at - question_ended_at,
+        )
+
     @Slot(object)
     def _on_reply_ready(self, reply: CompanionReply) -> None:
         if not self._is_current(reply.generation):
             return
+        # "First sound" is now: playback (or, with no voice, the answer shown as text) starts in this call.
+        self._answer_timing = (reply.generation, reply.spoken_part_at, reply.audio_at, self._monotonic())
         self.reply_text_changed.emit(reply.spoken_text)
         speak_text = getattr(self._player, "speak_text", None)
         # No ElevenLabs audio but a voice error: the Windows voice says it instead (if the player has one).

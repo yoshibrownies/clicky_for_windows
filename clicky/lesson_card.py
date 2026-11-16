@@ -544,10 +544,12 @@ class LessonCard(QWidget):
     def has_animation_label(self, label: str) -> bool:
         return any(block.scene is not None and block.scene.has_label(label) for block in self._blocks)
 
-    def _settle_waiting(self, now: float) -> None:
+    def _settle_waiting(self, now: float) -> bool:
         """After a slot was filled or dropped: waiting rings and a waiting highlight draw if their object arrived,
-        keep waiting while slots remain, and are dropped silently once none is left."""
+        keep waiting while slots remain, and are dropped silently once none is left. Returns whether any of them
+        started drawing (the caller then runs the frame timer)."""
         pending = self._has_pending()
+        became_live = False
         for block in list(self._blocks):
             if block.kind != "ring" or not block.waiting:
                 continue
@@ -555,6 +557,7 @@ class LessonCard(QWidget):
             if target is not None:
                 block.waiting, block.target, block.target_resolved = False, target, True
                 block.starts_at, block.reveal_seconds = now, RING_DRAW_SECONDS
+                became_live = True
             elif not pending:
                 self._blocks.remove(block)
         label = self._waiting_highlight
@@ -566,8 +569,10 @@ class LessonCard(QWidget):
             if animation is not None:
                 self._waiting_highlight = None
                 self._highlight = (label, max(now, animation.starts_at), animation)
+                became_live = True
             elif not pending:
                 self._waiting_highlight = None
+        return became_live
 
     def fill_animation(self, name: str, scene: Scene | None) -> bool:
         """The scene arrived: the newest slot kept for `name` becomes an animation that starts now."""
@@ -593,7 +598,8 @@ class LessonCard(QWidget):
         kept = [block for block in self._blocks if block.kind != "pending"]
         if len(kept) != len(self._blocks):
             self._blocks = kept
-            self._settle_waiting(after)
+            if self._settle_waiting(after):
+                self._timer.start(FRAME_INTERVAL_MS)  # a ring or highlight that was waiting draws now
             height = self._content_height()
             if height < self.height():
                 self.resize(self.width(), height)

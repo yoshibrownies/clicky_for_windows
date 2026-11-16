@@ -114,6 +114,14 @@ def test_parts_carry_labels_that_rings_can_find():
     assert {"app", "database", "SELECT items", "3 rows"} <= labels
 
 
+def test_exchange_messages_are_labelled_once_on_their_resting_text():
+    scene = expand_motion("exchange", "app -> database: SELECT items | database -> app: 3 rows")
+    for message in ("SELECT items", "3 rows"):
+        labelled = [obj for obj in scene.objects if obj.label == message]
+        assert len(labelled) == 1, message  # [RING:message] finds the settled text, not the moving packet
+        assert labelled[0].text is not None and labelled[0].text(scene.duration) == message
+
+
 def test_last_frame_is_complete():
     """Everything that stays has arrived by the end (the card keeps a still of the last frame)."""
     for kind, body, _ in EXAMPLES:

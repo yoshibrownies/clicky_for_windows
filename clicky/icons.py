@@ -161,7 +161,36 @@ ICON_ALIASES: dict[str, str] = {
     "mug": "coffee",
     "tea": "coffee",
     "cup": "coffee",
+    "stack": "layers",
+    "test": "clipboard-check",
+    "cart": "shopping-cart",
+    "alarm": "alarm-clock",
+    "question": "circle-question-mark",
+    "robot": "bot",
 }
+
+# Words with several meanings: their picture is used only when the word stands alone. With other words ("tea bag",
+# "power plant") the meaning may differ, so nothing is drawn rather than a wrong picture. Every target exists (tested).
+SOLO_ICON_ALIASES: dict[str, str] = {
+    "bag": "shopping-bag",
+    "plant": "sprout",
+    "tree": "tree-deciduous",
+}
+
+# Parts of a Lucide name that only vary the drawing (a frame, a direction, a variant number). A name made of a word
+# plus only these still pictures that word ("message-circle", "trash-2"); any other part gives it another meaning
+# ("plant-pot", "iv-bag", "file-stack", "test-tube").
+MODIFIER_PARTS = frozenset(
+    {"circle", "square", "round", "simple", "alt", "up", "down", "left", "right", "cw", "ccw", "asc", "desc", "in"}
+)
+
+
+def _plain_name_match(name: str, forms: frozenset[str]) -> bool:
+    """Whether `name` pictures the word (one of `forms`): it holds the word and otherwise only modifier parts."""
+    parts = name.split("-")
+    if not forms & set(parts):
+        return False
+    return all(part in forms or part in MODIFIER_PARTS or part.isdigit() for part in parts)
 
 
 @cache
@@ -170,16 +199,18 @@ def find_icon(words) -> str | None:
     picture). Stop words and single letters are ignored; an alias for the whole phrase wins; then an exact name beats a
     name holding all the words, which beats name-or-tags holding all of them (several words only, and one must be in
     the name), which beats a partial match (most of the words, one of them a whole part of the name; never a tag alone).
-    Otherwise, with several words, only the last word (the head noun) counts: its alias, else a name holding it.
-    Rarer words count more; ties go
-    to the shorter name."""
+    A single word only matches a name that is the word plus modifier parts (`_plain_name_match`): "stack" never finds
+    "file-stack". Otherwise, with several words, only the last word (the head noun) counts: its alias (not a solo
+    alias), else the name equal to it, else a name that is it plus modifier parts. Rarer words count more; ties go to
+    the shorter name."""
     if not isinstance(words, str):
         return None
     tokens = [t for t in _WORDS_PATTERN.findall(words.lower()) if len(t) > 1 and t not in STOP_WORDS][:MAX_ICON_WORDS]
     if not tokens:
         return None
     library = _library()
-    alias = ICON_ALIASES.get(" ".join(tokens))
+    phrase = " ".join(tokens)
+    alias = ICON_ALIASES.get(phrase) or SOLO_ICON_ALIASES.get(phrase)
     if alias in library:
         return alias
     wanted = [_word_forms(token) for token in tokens]
@@ -198,6 +229,8 @@ def find_icon(words) -> str | None:
     for name, in_name, in_either in matches:
         if name == exact_name:
             tier = 4
+        elif not several and not _plain_name_match(name, wanted[0]):
+            continue  # a single word inside a name with another meaning ("test" in "test-tube")
         elif all(in_name):
             tier = 3
         elif several and all(in_either) and any(in_name):
@@ -217,7 +250,9 @@ def find_icon(words) -> str | None:
         if ICON_ALIASES.get(head) in library:
             return ICON_ALIASES[head]
         forms = _word_forms(head)
-        named = sorted((name for name in library if forms & set(name.split("-"))), key=lambda n: (len(n), n))
+        if head in library:
+            return head
+        named = sorted((name for name in library if _plain_name_match(name, forms)), key=lambda n: (len(n), n))
         return named[0] if named else None
     return best[1] if best else None
 

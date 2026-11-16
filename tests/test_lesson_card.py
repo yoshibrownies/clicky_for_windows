@@ -803,6 +803,22 @@ def test_ring_keeps_waiting_while_other_slots_remain_and_goes_when_none_do(qt_ap
         card.discard()
 
 
+def test_a_waiting_ring_resolved_by_dropping_the_slots_starts_animating(qt_app):
+    card = make_card()
+    try:
+        card.reserve_animation("roll")
+        card.ring("later note")  # nothing called that yet: waits for the scene
+        ring = card._blocks[-1]
+        assert ring.waiting
+        card.add_note("later note")  # now something is, but the ring still waits while the slot remains
+        card._timer.stop()  # everything else has finished animating
+        card.drop_pending(time.monotonic())
+        assert not ring.waiting and ring.target_resolved
+        assert card.is_animating  # the ring draws, rather than staying frozen
+    finally:
+        card.discard()
+
+
 def test_ring_on_an_existing_item_does_not_wait(qt_app):
     card = make_card()
     try:

@@ -510,8 +510,7 @@ def _exchange_scene(body: str) -> Scene | None:
                 "w": packet,
                 "h": round(packet * PLOT_WIDTH_PX / PLOT_HEIGHT_PX, 3),
                 "color": color,
-                "fill": color,
-                "label": message,
+                "fill": color,  # no label: [RING:message] targets the resting text below, not the moving packet
                 "start": round(begin + 0.1, 3),
                 "end": round(arrive + 0.2, 3),
             }

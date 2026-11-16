@@ -102,10 +102,10 @@ HOLDING_LINE = "still thinking, one moment."
 DEADLINE_CHECK_SECONDS = 0.1
 
 
-def last_sentence_end(text: str) -> int:
-    """Where the last complete sentence ends: just after a `.`, `!` or `?` followed by whitespace or the end of the
-    text, not inside a [TAG]. 0 if there is no complete sentence yet."""
-    end = 0
+def sentence_ends(text: str) -> list[int]:
+    """Where each complete sentence ends: just after a `.`, `!` or `?` followed by whitespace or the end of the text,
+    not inside a [TAG] (so not inside 1.5 or a tag's own text either)."""
+    ends: list[int] = []
     tag_depth = 0
     for index, character in enumerate(text):
         if character == "[":
@@ -113,8 +113,47 @@ def last_sentence_end(text: str) -> int:
         elif character == "]":
             tag_depth = max(0, tag_depth - 1)
         elif character in ".!?" and tag_depth == 0 and (index + 1 == len(text) or text[index + 1].isspace()):
-            end = index + 1
-    return end
+            ends.append(index + 1)
+    return ends
+
+
+def last_sentence_end(text: str) -> int:
+    """Where the last complete sentence ends (see `sentence_ends`). 0 if there is no complete sentence yet."""
+    ends = sentence_ends(text)
+    return ends[-1] if ends else 0
+
+
+# A sentence shorter than this is spoken in one clip with the next one, so the voice doesn't sound choppy.
+MIN_CLIP_CHARS = 40
+
+
+def speech_clips(text: str) -> list[str]:
+    """Split the spoken text into the clips a local voice makes one at a time. Joined, they are exactly `text`.
+
+    The first clip is the first sentence alone, however short, so the first sound comes as soon as possible. After
+    that, a sentence under MIN_CLIP_CHARS joins the next one (the last one joins the one before)."""
+    pieces: list[str] = []
+    start = 0
+    for end in sentence_ends(text):
+        pieces.append(text[start:end])
+        start = end
+    if text[start:].strip() or not pieces:
+        pieces.append(text[start:])
+    elif pieces:
+        pieces[-1] += text[start:]  # trailing whitespace stays with the last sentence
+    clips = pieces[:1]
+    pending = ""
+    for piece in pieces[1:]:
+        pending += piece
+        if len(pending.strip()) >= MIN_CLIP_CHARS:
+            clips.append(pending)
+            pending = ""
+    if pending:
+        if len(clips) > 1:
+            clips[-1] += pending
+        else:
+            clips.append(pending)
+    return clips
 
 
 @dataclass(frozen=True)
@@ -132,6 +171,9 @@ class CompanionReply:
     audio_at: float | None = None  # monotonic time the voice was ready (or failed)
     # The deadline came before the voice was ready: the Windows voice says it (or, with none, it is shown).
     windows_voice: bool = False
+    # Spoken sentence by sentence: `speech_audio` is the first clip, and these are every clip's share of
+    # `spoken_text` (the later clips follow through `_clip_ready`). Empty for an answer in one clip.
+    clip_text_lengths: tuple[int, ...] = ()
 
 
 @dataclass
@@ -282,6 +324,8 @@ class CompanionController(QObject):
     _scene_streamed = Signal(int, str, str)  # generation, name, scene JSON
     _reply_complete = Signal(int, float)  # generation, monotonic time the stream ended
     _holding_line = Signal(int)  # generation: the deadline came with no full sentence yet
+    _clip_ready = Signal(int, object)  # generation, audio of the next sentence clip
+    _clips_failed = Signal(int, str)  # generation, the rest of the answer (a clip couldn't be made)
     _interaction_failed = Signal(int, str)
     _nothing_heard = Signal(int)
     _processing_started = Signal(int)
@@ -332,6 +376,8 @@ class CompanionController(QObject):
 
         self._reply_ready.connect(self._on_reply_ready)
         self._holding_line.connect(self._on_holding_line)
+        self._clip_ready.connect(self._on_clip_ready)
+        self._clips_failed.connect(self._on_clips_failed)
         self._scene_streamed.connect(self._on_scene_streamed)
         self._reply_complete.connect(self._on_reply_complete)
         self._interaction_failed.connect(self._on_interaction_failed)
@@ -566,6 +612,7 @@ class CompanionController(QObject):
             speech_error: str | None,
             spoken_part_at: float,
             windows_voice: bool = False,
+            clip_text_lengths: tuple[int, ...] = (),
         ) -> None:
             spoken_text, point_target, visual_events = plan
             # Scenes that finished streaming while the voice was being made go straight into the plan.
@@ -593,12 +640,14 @@ class CompanionController(QObject):
                     spoken_part_at=spoken_part_at,
                     audio_at=self._monotonic(),
                     windows_voice=windows_voice,
+                    clip_text_lengths=clip_text_lengths,
                 )
             )
 
         reader = asyncio.ensure_future(read_stream())
         spoken_part_waiter = asyncio.ensure_future(spoken_part_complete.wait())
         speech_task: asyncio.Future | None = None
+        later_clips_task: asyncio.Future | None = None
         cut_at: int | None = None  # where the deadline cut the spoken part
         try:
             if not await self._wait_until_deadline(spoken_part_waiter, deadline):
@@ -630,15 +679,18 @@ class CompanionController(QObject):
                 spoken_part = streaming.spoken_part
                 plan = plan_reply(spoken_part)
 
-                # The voice is fetched once, with exactly these words (text after the first scene is never spoken),
-                # while the scene blocks go on streaming in the reader task.
+                # The voice is made with exactly these words (text after the first scene is never spoken), while the
+                # scene blocks go on streaming in the reader task. A local voice (Kokoro) makes it sentence by
+                # sentence: the answer starts once the first clip is ready, and the deadline waits only for that one.
                 speech_audio: bytes | None = None
                 speech_error: str | None = None
                 windows_voice = False
+                clips = self._speech_clips(plan[0])
                 if self._skip_elevenlabs:
                     speech_error = ELEVENLABS_QUOTA_USED_UP
                 else:
-                    speech_task = asyncio.ensure_future(self._services.fetch_speech(plan[0]))
+                    first_words = clips[0].strip() if len(clips) > 1 else plan[0]
+                    speech_task = asyncio.ensure_future(self._services.fetch_speech(first_words))
                     if await self._wait_until_deadline(speech_task, deadline):
                         try:
                             speech_audio = speech_task.result()
@@ -656,7 +708,14 @@ class CompanionController(QObject):
                             "answer cut off at %.0f s: the voice wasn't ready, the Windows voice says the answer",
                             ANSWER_DEADLINE_SECONDS,
                         )
-                emit_reply(spoken_part, plan, speech_audio, speech_error, spoken_part_at, windows_voice)
+                clip_text_lengths: tuple[int, ...] = ()
+                if speech_audio is not None and len(clips) > 1:
+                    clip_text_lengths = tuple(len(clip) for clip in clips)
+                emit_reply(
+                    spoken_part, plan, speech_audio, speech_error, spoken_part_at, windows_voice, clip_text_lengths
+                )
+                if clip_text_lengths:
+                    later_clips_task = asyncio.ensure_future(self._make_later_clips(generation, clips[1:]))
 
             try:
                 await reader  # the remaining scene blocks, each sent on as it completes
@@ -672,10 +731,34 @@ class CompanionController(QObject):
                 if ignored_text:
                     logger.debug("Ignoring text after the first scene block: %r", ignored_text[:200])
             self._reply_complete.emit(generation, self._monotonic())
+            if later_clips_task is not None:
+                await later_clips_task  # the rest of the voice, one sentence clip at a time
         finally:
-            for task in (reader, spoken_part_waiter, speech_task):
+            for task in (reader, spoken_part_waiter, speech_task, later_clips_task):
                 if task is not None and not task.done():
                     task.cancel()
+
+    def _speech_clips(self, spoken_text: str) -> list[str]:
+        """The clips to make the voice in: sentence by sentence for a local voice (Kokoro, whose speed is per
+        character, so a whole answer takes too long before the first word) when the player can queue clips; one clip
+        otherwise (ElevenLabs is quick for a whole answer, and a round trip per sentence would cost more)."""
+        if getattr(self._services, "speaks_in_sentences", False) and hasattr(self._player, "play_clips"):
+            return speech_clips(spoken_text)
+        return [spoken_text]
+
+    async def _make_later_clips(self, generation: int, clips: Sequence[str]) -> None:
+        """Make each clip after the first, in order, while the earlier ones play. Cancelled (between clips) when the
+        answer is interrupted. If one fails, the Windows voice says the rest rather than going silent."""
+        for index, clip in enumerate(clips):
+            try:
+                audio = await self._services.fetch_speech(clip.strip())
+            except asyncio.CancelledError:
+                raise
+            except Exception as tts_error:
+                logger.warning("Text-to-speech failed mid-answer, the Windows voice says the rest: %s", tts_error)
+                self._clips_failed.emit(generation, " ".join(rest.strip() for rest in clips[index:]))
+                return
+            self._clip_ready.emit(generation, audio)
 
     async def _wait_until_deadline(self, future: asyncio.Future, deadline: float | None) -> bool:
         """Wait for `future` until `deadline` (monotonic; None waits as long as it takes). Returns whether it's done.
@@ -808,8 +891,21 @@ class CompanionController(QObject):
         if use_windows_voice:
             self._fallback_text = reply.spoken_text
             speak_text(reply.spoken_text)
+        elif reply.clip_text_lengths:
+            self._fallback_text = reply.spoken_text  # shown if a later clip fails and the Windows voice fails too
+            self._player.play_clips(reply.speech_audio, list(reply.clip_text_lengths))
         else:
             self._player.play(reply.speech_audio)
+
+    @Slot(int, object)
+    def _on_clip_ready(self, generation: int, audio: bytes) -> None:
+        if self._is_current(generation) and self.state is CompanionState.RESPONDING:
+            self._player.append_clip(audio)
+
+    @Slot(int, str)
+    def _on_clips_failed(self, generation: int, rest_text: str) -> None:
+        if self._is_current(generation) and self.state is CompanionState.RESPONDING:
+            self._player.append_text(rest_text)
 
     # ----- helpers -----
 

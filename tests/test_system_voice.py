@@ -137,3 +137,142 @@ def test_a_timeout_is_reported_as_a_failure_even_if_stopping_reports_ready(qt_ap
     voice.speak("hello")
     wait_until(lambda: events["finished"], timeout=2.0)
     assert failures and events["finished"] == 1
+
+
+# ---------- sentence by sentence: several clips, one answer ----------
+
+
+class FakeClipPlayer:
+    """Stands in for SpeechPlayer: records play(), emits its signals when the test says so."""
+
+    def __init__(self) -> None:
+        from PySide6.QtCore import QObject, Signal
+
+        class Signals(QObject):
+            started = Signal()
+            progress = Signal(float)
+            finished = Signal()
+
+        self._signals = Signals()
+        self.started = self._signals.started
+        self.progress = self._signals.progress
+        self.finished = self._signals.finished
+        self.played: list[bytes] = []
+        self.is_playing = False
+
+    def play(self, audio: bytes) -> None:
+        self.stop()
+        self.played.append(audio)
+        self.is_playing = True
+        self.started.emit()
+
+    def stop(self) -> None:
+        if self.is_playing:
+            self.is_playing = False
+            self.finished.emit()
+
+    def end_clip(self) -> None:
+        self.progress.emit(1.0)
+        self.stop()
+
+
+def clip_output():
+    from clicky.system_voice import SystemVoice, VoiceOutput
+
+    player = FakeClipPlayer()
+    output = VoiceOutput(player, SystemVoice(engine="mock"))
+    return output, player, record(output)
+
+
+def test_clips_play_in_order_as_one_answer(qt_app):
+    output, player, events = clip_output()
+    output.play_clips(b"one", [10, 30])
+    assert player.played == [b"one"] and events["started"] == 1
+    player.progress.emit(0.5)
+    output.append_clip(b"two")
+    player.end_clip()
+    wait_until(lambda: player.played == [b"one", b"two"])
+    assert events["started"] == 1 and events["finished"] == 0  # the second clip is not a new answer
+    player.progress.emit(0.5)
+    player.end_clip()
+    QCoreApplication.processEvents()
+    assert events["finished"] == 1 and not output.is_playing
+    progress = events["progress"]
+    assert progress == sorted(progress) and progress.count(1.0) == 1 and progress[-1] == 1.0
+    assert progress[0] == 0.125 and 0.625 in progress  # weighted by each clip's share of the text
+
+
+def test_a_clip_not_ready_yet_is_waited_for(qt_app):
+    output, player, events = clip_output()
+    output.play_clips(b"one", [10, 10])
+    player.end_clip()
+    QCoreApplication.processEvents()
+    assert events["finished"] == 0 and output.is_playing  # still speaking: the next sentence is on its way
+    assert events["progress"][-1] == 0.5  # progress holds
+    output.append_clip(b"two")
+    wait_until(lambda: player.played == [b"one", b"two"])
+    player.end_clip()
+    QCoreApplication.processEvents()
+    assert events["finished"] == 1
+
+
+def test_stopping_clips_finishes_once_and_drops_the_rest(qt_app):
+    output, player, events = clip_output()
+    output.play_clips(b"one", [10, 10, 10])
+    output.append_clip(b"two")
+    output.stop()
+    QCoreApplication.processEvents()
+    assert events["finished"] == 1 and not output.is_playing
+    output.append_clip(b"three")  # a clip made after the interrupt
+    wait_until(lambda: True)
+    time.sleep(0.05)
+    QCoreApplication.processEvents()
+    assert player.played == [b"one"] and events["finished"] == 1
+
+
+def test_stopping_while_waiting_between_clips_finishes_once(qt_app):
+    output, player, events = clip_output()
+    output.play_clips(b"one", [10, 10])
+    player.end_clip()
+    QCoreApplication.processEvents()
+    output.stop()
+    assert events["finished"] == 1 and not output.is_playing
+
+
+def test_heard_part_at_a_mid_clip_interrupt_is_the_right_text(qt_app):
+    from clicky.visuals import heard_part
+
+    text = "the first sentence is here. the second sentence comes after it and is longer."
+    first_length = len("the first sentence is here.")
+    output, player, events = clip_output()
+    output.play_clips(b"one", [first_length, len(text) - first_length])
+    output.append_clip(b"two")
+    player.end_clip()
+    wait_until(lambda: len(player.played) == 2)
+    player.progress.emit(0.3)
+    output.stop()
+    heard = heard_part(text, max(events["progress"]))
+    assert heard.startswith("the first sentence is here.") and "longer" not in heard
+
+
+def test_the_rest_can_be_spoken_by_the_windows_voice(qt_app):
+    output, player, events = clip_output()
+    output.play_clips(b"one", [10, 10, 10])
+    player.end_clip()
+    output.append_text("the rest of the answer")  # a later clip couldn't be made
+    output.append_clip(b"late")  # ignored: the Windows voice already has the rest
+    wait_until(lambda: events["finished"])
+    QCoreApplication.processEvents()
+    assert player.played == [b"one"] and events["finished"] == 1 and events["started"] == 1
+    assert events["progress"] == sorted(events["progress"]) and events["progress"].count(1.0) == 1
+
+
+def test_if_the_windows_voice_cannot_say_the_rest_the_answer_still_ends(qt_app):
+    output, player, events = clip_output()
+    failures = record_failures(output)
+    output.play_clips(b"one", [10, 10])
+    player.end_clip()
+    output.append_text("   ")  # nothing the Windows voice can say: it reports only a failure
+    wait_until(lambda: events["finished"])
+    QCoreApplication.processEvents()
+    assert failures and events["finished"] == 1 and not output.is_playing

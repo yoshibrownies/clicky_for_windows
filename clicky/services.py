@@ -62,6 +62,12 @@ class WorkerServices:
     def _uses_kokoro(self) -> bool:
         return self._settings.voice_engine == "kokoro"
 
+    @property
+    def speaks_in_sentences(self) -> bool:
+        """Whether the controller should ask for the voice one sentence at a time: yes for Kokoro (its time grows with
+        the text, so the first sentence plays while the rest is made); no for ElevenLabs (one quick round trip)."""
+        return self._uses_kokoro()
+
     async def fetch_speech(self, text: str) -> bytes:
         """The spoken answer as audio bytes: a Kokoro WAV (made in a worker thread) or an ElevenLabs MP3."""
         if not self._uses_kokoro():

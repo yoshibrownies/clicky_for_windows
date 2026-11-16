@@ -1266,3 +1266,139 @@ def test_last_sentence_end_ignores_full_stops_inside_tags():
     assert last_sentence_end("costs 1.5 dollars") == 0
     assert last_sentence_end("see [CARD:step one. then two") == 0
     assert last_sentence_end("see [CARD:a. b] now. and") == 20
+
+
+# ---------- Kokoro speaks sentence by sentence ----------
+
+THREE_SENTENCES = (
+    "the first sentence is short. ",
+    "the second sentence is quite a bit longer than that one. ",
+    "the third sentence also has plenty of words in it.",
+)
+
+
+class SentenceServices(FakeServices):
+    """A local voice (like Kokoro): the controller asks for one sentence at a time. Clips listed in `gated` wait for
+    `gate`; clips listed in `failing` raise."""
+
+    speaks_in_sentences = True
+
+    def __init__(self, gated=(), failing=(), **kwargs) -> None:
+        kwargs.setdefault("reply_chunks", THREE_SENTENCES)
+        super().__init__(**kwargs)
+        self.gated = gated
+        self.failing = failing
+        self.gate = asyncio.Event()
+
+    async def fetch_speech(self, text):
+        self.spoken.append(text)
+        if len(self.spoken) - 1 in self.gated:
+            await self.gate.wait()
+        if len(self.spoken) - 1 in self.failing:
+            raise RuntimeError("kokoro failed")
+        return f"wav:{text}".encode()
+
+
+class ClipPlayer(SpeakingPlayer):
+    """Like VoiceOutput's sentence-by-sentence interface."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.clip_lengths: list[int] = []
+        self.appended: list[bytes] = []
+        self.appended_texts: list[str] = []
+
+    def play_clips(self, first: bytes, clip_text_lengths: list[int]) -> None:
+        self.played.append(first)
+        self.clip_lengths = list(clip_text_lengths)
+
+    def append_clip(self, audio: bytes) -> None:
+        self.appended.append(audio)
+
+    def append_text(self, text: str) -> None:
+        self.appended_texts.append(text)
+
+
+def test_speech_clips_split_at_sentences_and_merge_short_ones():
+    from clicky.controller import speech_clips
+
+    text = "Hi. costs 1.5 dollars here, which is quite a lot really. Ok. then a last long sentence to finish this."
+    clips = speech_clips(text)
+    assert "".join(clips) == text  # every character is in exactly one clip, so the lengths add up
+    assert [clip.strip() for clip in clips] == [
+        "Hi.",  # the first clip is one sentence, however short: the first sound comes soonest
+        "costs 1.5 dollars here, which is quite a lot really.",  # no split inside 1.5
+        "Ok. then a last long sentence to finish this.",  # a short sentence joins the next
+    ]
+    assert speech_clips("no full stop") == ["no full stop"]
+    assert [c.strip() for c in speech_clips("A first sentence. a much longer second one here. ok.")] == [
+        "A first sentence.",
+        "a much longer second one here. ok.",  # a short last sentence joins the one before
+    ]
+
+
+def test_kokoro_answers_are_spoken_sentence_by_sentence(qt_app, runner):
+    services = SentenceServices()
+    player = ClipPlayer()
+    controller, player, clock, _, plans = clocked_controller(runner, services, player=player)
+    ask(controller)
+    wait_until(lambda: len(player.appended) == 2)
+    spoken_text = plans[0].spoken_text
+    assert services.spoken == [sentence.strip() for sentence in THREE_SENTENCES]
+    assert player.played == [b"wav:the first sentence is short."]
+    assert sum(player.clip_lengths) == len(spoken_text) and len(player.clip_lengths) == 3
+    assert player.appended == [f"wav:{sentence.strip()}".encode() for sentence in THREE_SENTENCES[1:]]
+    assert controller.state is CompanionState.RESPONDING
+    controller.handle_playback_finished()
+    assert len(controller.history) == 1
+
+
+def test_the_deadline_waits_only_for_the_first_clip(qt_app, runner):
+    from clicky.controller import ANSWER_DEADLINE_SECONDS
+
+    services = SentenceServices(gated=(1,))
+    player = ClipPlayer()
+    controller, player, clock, _, plans = clocked_controller(runner, services, player=player)
+    ask(controller)
+    wait_until(lambda: player.played)
+    clock.now = ANSWER_DEADLINE_SECONDS + 5  # the second clip is still being made: that's fine, speech has started
+    time.sleep(0.3)
+    QCoreApplication.processEvents()
+    assert player.spoken_texts == [] and player.appended == []
+    runner.call_soon(services.gate.set)
+    wait_until(lambda: len(player.appended) == 2)
+    assert player.spoken_texts == []
+
+
+def test_interrupting_stops_making_more_clips(qt_app, runner):
+    services = SentenceServices(gated=(1,))
+    player = ClipPlayer()
+    controller, player, clock, _, _ = clocked_controller(runner, services, player=player)
+    ask(controller)
+    wait_until(lambda: len(services.spoken) == 2)  # the second clip is being made
+    assert controller.stop_speaking() is True  # Esc
+    runner.call_soon(services.gate.set)
+    wait_until(lambda: runner.in_flight_count == 0)
+    time.sleep(0.05)
+    QCoreApplication.processEvents()
+    assert len(services.spoken) == 2  # the third sentence was never made
+    assert player.appended == []  # and nothing made after the interrupt is played
+
+
+def test_a_later_clip_that_fails_hands_the_rest_to_the_windows_voice(qt_app, runner):
+    services = SentenceServices(failing=(1,))
+    player = ClipPlayer()
+    controller, player, clock, _, _ = clocked_controller(runner, services, player=player)
+    ask(controller)
+    wait_until(lambda: player.appended_texts)
+    assert player.appended == []
+    assert player.appended_texts == [" ".join(sentence.strip() for sentence in THREE_SENTENCES[1:])]
+    assert len(services.spoken) == 2  # no more clips are made once the Windows voice has the rest
+
+
+def test_without_a_clip_player_the_whole_answer_is_one_clip(qt_app, runner):
+    services = SentenceServices()
+    controller, player, clock, _, _ = clocked_controller(runner, services)  # SpeakingPlayer: no play_clips
+    ask(controller)
+    wait_until(lambda: player.played)
+    assert len(services.spoken) == 1 and len(player.played) == 1

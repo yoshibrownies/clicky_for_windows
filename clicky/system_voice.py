@@ -8,6 +8,8 @@ the visual director keep a single player.
 from __future__ import annotations
 
 import logging
+from collections import deque
+from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtTextToSpeech import QTextToSpeech
@@ -113,9 +115,31 @@ class SystemVoice(QObject):
         self.finished.emit()
 
 
+@dataclass
+class _ClipSession:
+    """One answer spoken as several clips (sentence by sentence). Touched only on the GUI thread."""
+
+    clip_text_lengths: list[int]
+    index: int = 0  # the clip playing now, or waited for
+    spoken_length: int = 0  # text length of the clips already finished
+    queued: deque = field(default_factory=deque)  # bytes (a clip) or str (the rest, for the Windows voice)
+    current: str | None = None  # "audio" | "text" | "starting" | None (waiting for the next clip)
+    has_rest_text: bool = False
+    started: bool = False
+    last_progress: float = 0.0
+
+    @property
+    def total_length(self) -> int:
+        return max(1, sum(self.clip_text_lengths))
+
+
 class VoiceOutput(QObject):
-    """One player for the controller: Kokoro WAVs / ElevenLabs MP3s through `play`, the Windows voice through
-    `speak_text`."""
+    """One player for the controller: Kokoro WAVs / ElevenLabs MP3s through `play` (or `play_clips` + `append_clip`
+    for an answer made sentence by sentence), the Windows voice through `speak_text`.
+
+    Clips of one answer report one `started`, one `finished` and one `progress` 0..1 over the whole answer: each clip
+    counts for its share of the answer's text (the voice director and `heard_part` read progress as a fraction of the
+    text), and within a clip by its playback position. Progress never goes back and reaches 1.0 once."""
 
     started = Signal()
     progress = Signal(float)
@@ -126,24 +150,148 @@ class VoiceOutput(QObject):
         super().__init__(parent)
         self._player = player
         self._voice = voice
-        for source in (player, voice):
-            source.started.connect(self.started)
-            source.progress.connect(self.progress)
-            source.finished.connect(self.finished)
+        self._clips: _ClipSession | None = None
+        self._ignore_sources = False  # while stop() silences the sources, it reports the one "finished" itself
+        player.started.connect(self._on_source_started)
+        voice.started.connect(self._on_source_started)
+        player.progress.connect(lambda fraction: self._on_source_progress("audio", fraction))
+        voice.progress.connect(lambda fraction: self._on_source_progress("text", fraction))
+        player.finished.connect(lambda: self._on_source_finished("audio"))
+        voice.finished.connect(lambda: self._on_source_finished("text"))
         voice.failed.connect(self.failed)
 
     @property
     def is_playing(self) -> bool:
-        return self._player.is_playing or self._voice.is_playing
+        return self._clips is not None or self._player.is_playing or self._voice.is_playing
 
     def play(self, audio: bytes) -> None:
+        self._end_clips()
         self._voice.stop()
         self._player.play(audio)
 
+    def play_clips(self, first: bytes, clip_text_lengths: list[int]) -> None:
+        """Start an answer made of len(clip_text_lengths) clips: `first` plays now, the others come by append_clip."""
+        self.stop()
+        self._clips = _ClipSession(list(clip_text_lengths))
+        self._start(self._clips, first)
+
+    def append_clip(self, audio: bytes) -> None:
+        """The next clip of the answer: played as soon as the ones before it have finished."""
+        session = self._clips
+        if session is None or session.has_rest_text:
+            return
+        session.queued.append(audio)
+        self._advance(session)
+
+    def append_text(self, text: str) -> None:
+        """The rest of the answer couldn't be made as clips: the Windows voice says it after the clips before it."""
+        session = self._clips
+        if session is None or session.has_rest_text:
+            return
+        session.has_rest_text = True
+        session.queued.append(text)
+        self._advance(session)
+
     def speak_text(self, text: str) -> None:
+        self._end_clips()
         self._player.stop()
         self._voice.speak(text)
 
     def stop(self) -> None:
-        self._player.stop()
-        self._voice.stop()
+        session, self._clips = self._clips, None
+        if session is None:
+            self._player.stop()
+            self._voice.stop()
+            return
+        self._ignore_sources = True
+        try:
+            self._player.stop()
+            self._voice.stop()
+        finally:
+            self._ignore_sources = False
+        self.finished.emit()
+
+    def _end_clips(self) -> None:
+        if self._clips is not None:
+            self.stop()
+
+    # ----- clips -----
+
+    def _start(self, session: _ClipSession, item: bytes | str) -> None:
+        if isinstance(item, str):
+            session.current = "text"
+            self._voice.speak(item)
+            if self._clips is session and session.current == "text" and not self._voice.is_playing:
+                # No Windows voice: speak() reported only `failed` (forwarded), no "finished". End the answer.
+                self._on_source_finished("text")
+        else:
+            session.current = "audio"
+            self._player.play(item)
+
+    def _advance(self, session: _ClipSession) -> None:
+        """Between clips: start the next one if it's here, end the answer after the last, else wait."""
+        if self._clips is not session or session.current is not None:
+            return
+        if session.index >= len(session.clip_text_lengths):
+            self._clips = None
+            self._emit_progress(session, 1.0)
+            self.finished.emit()
+            return
+        if not session.queued:
+            return  # the next clip is still being made: no "finished", progress holds
+        item = session.queued.popleft()
+        # Started from the event loop, not from inside the player's own end-of-clip signal.
+        session.current = "starting"
+        QTimer.singleShot(0, self, lambda: self._start_queued(session, item))
+
+    def _start_queued(self, session: _ClipSession, item: bytes | str) -> None:
+        if self._clips is session and session.current == "starting":
+            self._start(session, item)
+
+    def _emit_progress(self, session: _ClipSession, value: float) -> None:
+        value = min(1.0, value)
+        if value > session.last_progress:
+            session.last_progress = value
+            self.progress.emit(value)
+
+    # ----- signals from the player and the Windows voice -----
+
+    def _on_source_started(self) -> None:
+        session = self._clips
+        if session is None:
+            self.started.emit()
+        elif not session.started:  # later clips starting are not a new answer
+            session.started = True
+            self.started.emit()
+
+    def _on_source_progress(self, kind: str, fraction: float) -> None:
+        session = self._clips
+        if session is None:
+            self.progress.emit(fraction)
+            return
+        if session.current != kind:
+            return
+        if kind == "text":  # the Windows voice says everything that is left
+            share = session.total_length - session.spoken_length
+        else:
+            share = session.clip_text_lengths[session.index]
+        self._emit_progress(session, (session.spoken_length + fraction * share) / session.total_length)
+
+    def _on_source_finished(self, kind: str) -> None:
+        if self._ignore_sources:
+            return
+        session = self._clips
+        if session is None:
+            self.finished.emit()
+            return
+        if session.current != kind:
+            return
+        if kind == "text":
+            session.spoken_length = session.total_length
+            session.index = len(session.clip_text_lengths)
+        else:
+            session.spoken_length += session.clip_text_lengths[session.index]
+            session.index += 1
+            self._emit_progress(session, session.spoken_length / session.total_length)
+        session.current = None
+        self._advance(session)

@@ -90,3 +90,8 @@ async def test_warm_up_logs_instead_of_raising_when_model_missing(tmp_path, capl
 def test_audio_file_suffix_detects_wav_and_defaults_to_mp3():
     assert audio_file_suffix(b"RIFF\x00\x00\x00\x00WAVE") == ".wav"
     assert audio_file_suffix(b"\xff\xfb\x90") == ".mp3"
+
+
+def test_only_the_local_voice_is_made_sentence_by_sentence():
+    assert WorkerServices(settings_for("kokoro"), kokoro_speech=FakeKokoroSpeech()).speaks_in_sentences is True
+    assert WorkerServices(settings_for("elevenlabs")).speaks_in_sentences is False

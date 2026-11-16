@@ -132,3 +132,22 @@ def test_route_card_event_sends_each_card_tag_to_the_stack():
         ("link", "Mix", (10, 20, 110, 70)),
         ("avoid", QRect(10, 20, 101, 51)),
     ]
+
+
+def test_route_card_event_plays_short_drawing_tags():
+    from types import SimpleNamespace
+
+    from clicky.app import route_card_event
+    from clicky.scene import Scene
+
+    played = []
+
+    class Cards:
+        def play_animation(self, scene):
+            played.append(scene)
+
+    route_card_event(Cards(), SimpleNamespace(kind="motion", label="compare", text="a = 3, b = 7", box=None))
+    route_card_event(Cards(), SimpleNamespace(kind="motion", label="compare", text="a = x", box=None))
+    route_card_event(Cards(), SimpleNamespace(kind="motion", label="nope", text="a = 3, b = 7", box=None))
+    assert len(played) == 1 and isinstance(played[0], Scene)
+    assert played[0].has_label("b")

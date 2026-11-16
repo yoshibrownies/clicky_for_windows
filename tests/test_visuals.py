@@ -4,6 +4,7 @@ from clicky.visuals import (
     MAX_CARDS,
     MAX_LINKS,
     MAX_MARKS,
+    MAX_MOTIONS,
     MAX_NOTES,
     MAX_RINGS,
     MAX_STEPS,
@@ -346,3 +347,40 @@ def test_step_sketch_accepts_words():
         .events[0]
         .text.endswith("||")
     )
+
+
+@pytest.mark.parametrize(
+    "tag, body",
+    [
+        ("MERGE", '"ada"|"ben" => "ada, ben" | with: ", "'),
+        ("SPLIT", '"a,b" => "a"|"b" | at: ","'),
+        ("EXCHANGE", "app -> database: SELECT items | database -> app: 3 rows"),
+        ("CHANGE", "total = 1000 | total = 1050"),
+        ("COMPARE", "a = 3, b = 7"),
+    ],
+)
+def test_short_drawing_tags_become_motion_events(tag, body):
+    reply = parse_visual_reply(f"look [{tag}:  {body}  ] here")
+    assert reply.spoken_text == "look here"
+    (event,) = reply.events
+    assert (event.kind, event.label, event.text) == ("motion", tag.lower(), body)
+
+
+def test_motion_body_whitespace_is_normalised_and_empty_bodies_dropped():
+    reply = parse_visual_reply("a [CHANGE:n = 1 |\n   n = 2] b [MERGE:   ] c")
+    assert [(e.kind, e.text) for e in reply.events] == [("motion", "n = 1 | n = 2")]
+
+
+def test_motions_have_their_own_limit():
+    text = " ".join(f"s [COMPARE:a = {i}, b = 2]" for i in range(MAX_MOTIONS + 1))
+    text += " " + " ".join(f"[ANIMATE:x{i}]" for i in range(2))
+    kinds = [e.kind for e in parse_visual_reply(text).events]
+    assert kinds.count("motion") == MAX_MOTIONS == 6
+
+
+def test_motion_with_separators_inside_quotes_still_parses():
+    from clicky.motions import expand_motion
+
+    (event,) = parse_visual_reply('joins [MERGE:"a:b"|"c" => "a:bc"] them').events
+    assert (event.kind, event.label, event.text) == ("motion", "merge", '"a:b"|"c" => "a:bc"')
+    assert expand_motion(event.label, event.text).has_label('"a:b"')

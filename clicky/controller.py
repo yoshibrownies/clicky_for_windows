@@ -177,6 +177,7 @@ def build_visual_plan(
             "step",
             "ring",
             "card",
+            "motion",
         ):
             screen_events.append(
                 ScreenVisualEvent(kind=event.kind, fraction=event.fraction, text=event.text, label=event.label)

@@ -27,6 +27,7 @@ from clicky.fonts import load_fonts
 from clicky.hotkey import VK_ESCAPE, HotkeyParseError, HotkeyPoller, KeyTapWatcher, PushToTalkEvent, parse_hotkey
 from clicky.kokoro_voice import KokoroSpeech, default_model_dir
 from clicky.lesson_card import CARD_WIDTH, DEFAULT_LINGER_SECONDS
+from clicky.motions import expand_motion
 from clicky.overlay import BuddyOverlay
 from clicky.playback import SpeechPlayer
 from clicky.scene import parse_scene
@@ -140,7 +141,8 @@ def build_escape_handler(controller, clear_all, something_visible):
 
 
 def route_card_event(cards, event) -> None:
-    """Send a card tag (TITLE, CARD, STEP, RING, LINK) to the card stack; a link's target box is kept clear."""
+    """Send a card tag (TITLE, CARD, STEP, RING, LINK) to the card stack; a link's target box is kept clear. A short
+    drawing tag (MERGE, SPLIT, EXCHANGE, CHANGE, COMPARE) plays as an animation; one that doesn't parse is dropped."""
     wide = event.label == "wide"
     if event.kind == "title":
         cards.set_title(event.text, wide)
@@ -150,6 +152,12 @@ def route_card_event(cards, event) -> None:
         cards.add_step(event.text)
     elif event.kind == "ring":
         cards.ring(event.text)
+    elif event.kind == "motion":
+        scene = expand_motion(event.label, event.text)
+        if scene is None:
+            logger.info("Ignored a %s drawing tag that didn't parse", event.label)
+        else:
+            cards.play_animation(scene)
     elif event.kind == "link":
         cards.link(event.text, event.box)
         if event.box is not None:

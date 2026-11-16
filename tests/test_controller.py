@@ -484,6 +484,13 @@ def test_card_events_pass_through():
     ]
 
 
+def test_motion_events_pass_through_with_their_tag_name():
+    from clicky.controller import build_visual_plan
+
+    _, _, events = build_visual_plan("see [COMPARE:a = 3, b = 7] this", [PRIMARY])
+    assert [(event.kind, event.label, event.text) for event in events] == [("motion", "compare", "a = 3, b = 7")]
+
+
 class CountingServices(FakeServices):
     def __init__(self, **options) -> None:
         super().__init__(**options)

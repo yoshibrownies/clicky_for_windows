@@ -164,3 +164,11 @@ def test_director_routes_new_card_events(qt_app):
     events.append(ScreenVisualEvent(kind="link", fraction=0.0, text="x", box=(1, 1, 50, 50)))
     director.start(VisualPlan("hi", tuple(events), has_audio=True))
     assert [e.kind for e in seen] == ["title", "card", "step", "ring", "link"]
+
+
+def test_director_routes_motion_events_to_the_card(qt_app):
+    seen = []
+    director = Sinks().make_director(card_event=seen.append)
+    event = ScreenVisualEvent(kind="motion", fraction=0.0, text="a = 1, b = 2", label="compare")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    assert seen == [event]

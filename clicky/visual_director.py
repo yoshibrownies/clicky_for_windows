@@ -130,7 +130,7 @@ class VisualDirector(QObject):
                 self._note(event.text)
             elif event.kind == "diagram":
                 self._diagram(event.text)
-            elif event.kind in ("title", "card", "step", "ring", "link"):
+            elif event.kind in ("title", "card", "step", "ring", "link", "motion"):
                 self._card_event(event)
             elif event.kind in ("heading", "formula", "highlight"):
                 self._card_text(event.kind, event.text)

@@ -20,6 +20,7 @@ MAX_STEPS = 8
 MAX_LINKS = 4  # their own budget: links do not use up MAX_MARKS
 MAX_RINGS = 6
 MAX_CARDS = 3
+MAX_MOTIONS = 6  # short drawing tags; their own budget, separate from MAX_ANIMATIONS
 MAX_STEP_TEXT = 40
 MAX_STEP_SUBLINE = 50
 MAX_SKETCH_PATH = 300
@@ -34,12 +35,27 @@ CARD_TEXT_TAGS = {
     "HIGHLIGHT": (4, 40),
 }
 MAX_NOTE_LENGTH = 80
+# Short drawing tags: one line each, expanded into a scene by motions.expand_motion.
+MOTION_TAG_NAMES = frozenset({"MERGE", "SPLIT", "EXCHANGE", "CHANGE", "COMPARE"})
+MAX_MOTION_BODY = 600
 
 # Any [UPPERCASE:...] tag. Known kinds become events; unknown ones are still stripped from speech.
 TAG_PATTERN = re.compile(r"\[([A-Z]{2,12}):([^\[\]]*)\]")
 TAG_START_PATTERN = re.compile(r"\[([A-Z]{2,12}):")
 KNOWN_TAG_NAMES = frozenset(
-    {"POINT", "UNDERLINE", "CIRCLE", "NOTE", "DIAGRAM", "ANIMATE", "STEP", "LINK", "RING", *CARD_TEXT_TAGS}
+    {
+        "POINT",
+        "UNDERLINE",
+        "CIRCLE",
+        "NOTE",
+        "DIAGRAM",
+        "ANIMATE",
+        "STEP",
+        "LINK",
+        "RING",
+        *CARD_TEXT_TAGS,
+        *MOTION_TAG_NAMES,
+    }
 )
 # Animation scenes are JSON (which needs square brackets), so they live in blocks rather than inline tags:
 # <scene name="roll">{...}</scene>, referenced from the speech by [ANIMATE:roll].
@@ -133,12 +149,14 @@ WIDE_SUFFIX_PATTERN = re.compile(r"\s*\|\s*wide\s*$", re.IGNORECASE)
 @dataclass(frozen=True)
 class VisualEvent:
     kind: str  # "point" | "underline" | "circle" | "note" | "diagram" | "animate" | "title" | "heading" | "formula" |
-    # "followup" | "highlight" | "step" | "ring" | "link" | "card"
+    # "followup" | "highlight" | "step" | "ring" | "link" | "card" | "motion"
     fraction: float
     box: tuple[int, int, int, int] | None = None  # underline/circle, screenshot pixels, (left, top, right, bottom)
     point: tuple[int, int] | None = None  # point, screenshot pixels
-    label: str = ""  # point label; "wide" on a title or card
-    text: str = ""  # note text, diagram spec, step "text|sub-line|sketch", ring/link item name or card title
+    label: str = ""  # point label; "wide" on a title or card; a motion's tag name in lower case ("merge", ...)
+    text: str = (
+        ""  # note text, diagram spec, step "text|sub-line|sketch", ring/link item name, card title or motion body
+    )
     screen_number: int | None = None  # 1-based screenshot index; None = the cursor's screen
 
 
@@ -276,6 +294,11 @@ def _parse_tag(name: str, body: str, fraction: float) -> VisualEvent | None:
         text = _truncate(text, maximum_length)
         # Follow-up questions are offered after the answer, wherever the model wrote them.
         return VisualEvent(kind=name.lower(), fraction=1.0 if name == "FOLLOWUP" else fraction, text=text, label=label)
+    if name in MOTION_TAG_NAMES:
+        text = " ".join(body.split())
+        if not text or len(text) > MAX_MOTION_BODY:
+            return None
+        return VisualEvent(kind="motion", fraction=fraction, text=text, label=name.lower())
     if name == "DIAGRAM":
         text = " ".join(body.split())
         if "->" not in text:
@@ -363,6 +386,7 @@ def parse_visual_reply(response_text: str) -> VisualReply:
         "step": MAX_STEPS,
         "ring": MAX_RINGS,
         "link": MAX_LINKS,
+        "motion": MAX_MOTIONS,
         **{name.lower(): limit for name, (limit, _) in CARD_TEXT_TAGS.items()},
     }
     counts = {
@@ -374,6 +398,7 @@ def parse_visual_reply(response_text: str) -> VisualReply:
         "step": 0,
         "ring": 0,
         "link": 0,
+        "motion": 0,
         **{name.lower(): 0 for name in CARD_TEXT_TAGS},
     }
     events: list[VisualEvent] = []

@@ -111,6 +111,12 @@ def test_a_tag_alone_never_makes_a_single_word_match():
     assert find_icon("cell") is None  # tags only: would otherwise draw an unrelated icon
 
 
+def test_kettle_photo_and_sync_find_a_picture():
+    assert find_icon("kettle") == "cooking-pot"
+    assert find_icon("photo") == "image"
+    assert find_icon("sync") == "refresh-cw"
+
+
 def test_every_alias_points_at_a_real_icon():
     from clicky.icons import ICON_ALIASES
 

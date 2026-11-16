@@ -167,6 +167,9 @@ ICON_ALIASES: dict[str, str] = {
     "alarm": "alarm-clock",
     "question": "circle-question-mark",
     "robot": "bot",
+    "kettle": "cooking-pot",
+    "photo": "image",
+    "sync": "refresh-cw",
 }
 
 # Words with several meanings: their picture is used only when the word stands alone. With other words ("tea bag",

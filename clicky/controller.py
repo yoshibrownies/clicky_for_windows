@@ -111,9 +111,33 @@ HOLDING_VOICE_SECONDS = 3.0
 DEADLINE_CHECK_SECONDS = 0.1
 
 
+# Abbreviations whose full stop never ends a sentence; "etc." ends one only last in the text or before a capital.
+ABBREVIATIONS = frozenset({"e.g.", "i.e.", "mr.", "mrs.", "ms.", "dr.", "vs.", "cf."})
+LIST_NUMBER_MAX_DIGITS = 2
+
+
+def _is_abbreviation_or_list_number(text: str, index: int) -> bool:
+    """Whether the full stop at `index` belongs to an abbreviation ("e.g.", "Mr.", "etc." mid-sentence) or a list
+    number ("1." at the start, after a colon or after another sentence) rather than ending a sentence."""
+    start = index
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "."):
+        start -= 1
+    word = text[start : index + 1].lower()
+    if word in ABBREVIATIONS:
+        return True
+    if word == "etc.":
+        following = text[index + 1 :].lstrip()
+        return bool(following) and not following[0].isupper()
+    if word[:-1].isdigit() and len(word) - 1 <= LIST_NUMBER_MAX_DIGITS:
+        before = text[:start].rstrip()
+        return not before or before[-1] in ":.!?" or text[len(before) : start].count("\n") > 0
+    return False
+
+
 def sentence_ends(text: str) -> list[int]:
     """Where each complete sentence ends: just after a `.`, `!` or `?` followed by whitespace or the end of the text,
-    not inside a [TAG] (so not inside 1.5 or a tag's own text either)."""
+    not inside a [TAG] (so not inside 1.5 or a tag's own text either), and not after an abbreviation ("e.g.", "Mr.")
+    or a list number ("1. ")."""
     ends: list[int] = []
     tag_depth = 0
     for index, character in enumerate(text):
@@ -122,6 +146,8 @@ def sentence_ends(text: str) -> list[int]:
         elif character == "]":
             tag_depth = max(0, tag_depth - 1)
         elif character in ".!?" and tag_depth == 0 and (index + 1 == len(text) or text[index + 1].isspace()):
+            if character == "." and _is_abbreviation_or_list_number(text, index):
+                continue
             ends.append(index + 1)
     return ends
 
@@ -133,19 +159,38 @@ def last_sentence_end(text: str) -> int:
 
 
 def cut_point(text: str) -> int:
-    """Where a deadline cuts `text`: after its last complete sentence (see `sentence_ends`). 0 if there is none."""
-    return last_sentence_end(text)
+    """Where a deadline cuts `text`: after its last complete sentence (see `sentence_ends`), plus the complete visual
+    tags right after it (the prompt puts each sentence's visuals after it), up to the next spoken word. 0 if there is
+    no complete sentence."""
+    cut = last_sentence_end(text)
+    if cut == 0:
+        return 0
+    position = cut
+    while True:
+        while position < len(text) and text[position].isspace():
+            position += 1
+        if position >= len(text) or text[position] != "[":
+            return cut
+        tag_end = text.find("]", position)
+        if tag_end < 0:
+            return cut  # an unfinished tag is left out
+        position = cut = tag_end + 1
 
 
-# A sentence shorter than this is spoken in one clip with the next one, so the voice doesn't sound choppy.
+# A first sentence shorter than this takes the next one into clip 1 (up to MAX_FIRST_CLIP_CHARS); from clip 3 on, a
+# sentence shorter than this joins the next one, so the voice doesn't sound choppy.
 MIN_CLIP_CHARS = 40
+MAX_FIRST_CLIP_CHARS = 160
 
 
 def speech_clips(text: str) -> list[str]:
     """Split the spoken text into the clips a local voice makes one at a time. Joined, they are exactly `text`.
 
-    The first clip is the first sentence alone, however short, so the first sound comes as soon as possible. After
-    that, a sentence under MIN_CLIP_CHARS joins the next one (the last one joins the one before)."""
+    Clip 1 is the first sentence, so the first sound comes soon; if that sentence is shorter than MIN_CLIP_CHARS, it
+    takes the next sentence too when the two fit in MAX_FIRST_CLIP_CHARS (a very short clip 1 would end before clip 2
+    is made). Clip 2 is the next single sentence, never merged, so it is ready before clip 1 ends. From clip 3 on, a
+    sentence shorter than MIN_CLIP_CHARS joins the next one, and a short last sentence joins clip 3 or later (never
+    clip 2: it then stays a clip of its own)."""
     pieces: list[str] = []
     start = 0
     for end in sentence_ends(text):
@@ -155,15 +200,21 @@ def speech_clips(text: str) -> list[str]:
         pieces.append(text[start:])
     elif pieces:
         pieces[-1] += text[start:]  # trailing whitespace stays with the last sentence
-    clips = pieces[:1]
+    first, rest = pieces[0], pieces[1:]
+    if rest and len(first.strip()) < MIN_CLIP_CHARS and len((first + rest[0]).strip()) <= MAX_FIRST_CLIP_CHARS:
+        first, rest = first + rest[0], rest[1:]
+    clips = [first]
+    if rest:
+        clips.append(rest[0])
+        rest = rest[1:]
     pending = ""
-    for piece in pieces[1:]:
+    for piece in rest:
         pending += piece
         if len(pending.strip()) >= MIN_CLIP_CHARS:
             clips.append(pending)
             pending = ""
     if pending:
-        if len(clips) > 1:
+        if len(clips) > 2:
             clips[-1] += pending
         else:
             clips.append(pending)
@@ -599,12 +650,12 @@ class CompanionController(QObject):
         blocks keep streaming in; each one that completes after that goes out through `scene_arrived`.
 
         Never more than ANSWER_DEADLINE_SECONDS after the question (decided at ACT_BY_SECONDS, so the sound starts
-        in time): if the spoken part isn't complete by then, the answer is cut after its last full sentence and the
-        Windows voice says it; if only the voice is late, the Windows voice
-        says the answer. With no full sentence yet, the holding line is said; then the first full sentence is spoken
-        as soon as it exists (cut the same way), or the whole spoken part if it completes first (its voice gets
-        HOLDING_VOICE_SECONDS); with neither HOLDING_ANSWER_SECONDS after the holding line, TOO_SLOW_LINE is said and
-        the answer dropped."""
+        in time): if the spoken part isn't complete by then, the answer is cut after its last full sentence (keeping
+        the visual tags right after it, see `cut_point`) and the Windows voice says it; if only the voice is late,
+        the Windows voice says the answer. With no full sentence yet, the holding line is said; then the first full
+        sentence is spoken as soon as it exists (cut the same way), or the whole spoken part if it completes first
+        (its voice gets HOLDING_VOICE_SECONDS); with neither HOLDING_ANSWER_SECONDS after the holding line,
+        TOO_SLOW_LINE is said and the answer dropped."""
         build_request_body = build_openai_chat_request_body if is_openai_model(self.model) else build_chat_request_body
         request_body = build_request_body(
             model=self.model,

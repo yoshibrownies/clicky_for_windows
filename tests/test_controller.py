@@ -1527,10 +1527,63 @@ def test_last_sentence_end_ignores_full_stops_inside_tags():
     assert last_sentence_end("see [CARD:a. b] now. and") == 20
 
 
+def ends_as_text(text):
+    from clicky.controller import sentence_ends
+
+    return [text[:end] for end in sentence_ends(text)]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("pick one, e.g. this one. done.", ["pick one, e.g. this one.", "pick one, e.g. this one. done."]),
+        ("the root, i.e. the top. ok", ["the root, i.e. the top."]),
+        ("ask Mr. Smith or Dr. Jones now. ok", ["ask Mr. Smith or Dr. Jones now."]),
+        ("cats vs. dogs. ok", ["cats vs. dogs."]),
+        ("apples, pears etc. are fruit. ok", ["apples, pears etc. are fruit."]),
+        ("apples, pears etc.", ["apples, pears etc."]),  # at the very end it does end the sentence
+        ("steps: 1. open it. 2. close it.", ["steps: 1. open it.", "steps: 1. open it. 2. close it."]),
+        ("1. first thing. ok", ["1. first thing."]),
+        ("the answer is 42. then more", ["the answer is 42."]),  # a number ending a sentence still ends it
+        ("costs 1.5 dollars. ok", ["costs 1.5 dollars."]),
+    ],
+)
+def test_sentence_ends_skip_abbreviations_and_list_numbers(text, expected):
+    assert ends_as_text(text) == expected
+
+
+def test_a_cut_keeps_the_visual_tags_right_after_the_last_sentence():
+    from clicky.controller import cut_point
+
+    text = "One. [NOTE:a] [RING:b]\nTwo three"
+    assert text[: cut_point(text)] == "One. [NOTE:a] [RING:b]"
+    assert "One. [NOTE:a] [RI"[: cut_point("One. [NOTE:a] [RI")] == "One. [NOTE:a]"  # an unfinished tag is left out
+    assert cut_point("One. Two [NOTE:x]") == 4  # tags after the next spoken word belong to the cut part
+    assert cut_point("no sentence [NOTE:x]") == 0
+
+
+def test_cut_answer_shows_the_visuals_placed_after_its_last_sentence(qt_app, runner):
+    services = WaitingGatedServices(reply_chunks=("One. [NOTE:remember this] Two three",), late_chunks=(" four.",))
+    controller, player, clock, _, plans = clocked_controller(runner, services)
+    from clicky.controller import ACT_BY_SECONDS
+
+    ask(controller)
+    wait_until(lambda: services.holding)
+    clock.now = ACT_BY_SECONDS + 0.1
+    wait_until(lambda: plans)
+    assert plans[0].spoken_text == "One."
+    assert [event.kind for event in plans[0].events] == ["note"]
+    runner.call_soon(services.release.set)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    controller.handle_playback_finished()
+    assert "[NOTE:remember this]" in controller.history.as_messages()[-1]["content"]
+
+
 # ---------- Kokoro speaks sentence by sentence ----------
 
 THREE_SENTENCES = (
-    "the first sentence is short. ",
+    "the first sentence is long enough to stand alone. ",
     "the second sentence is quite a bit longer than that one. ",
     "the third sentence also has plenty of words in it.",
 )
@@ -1585,15 +1638,43 @@ def test_speech_clips_split_at_sentences_and_merge_short_ones():
     clips = speech_clips(text)
     assert "".join(clips) == text  # every character is in exactly one clip, so the lengths add up
     assert [clip.strip() for clip in clips] == [
-        "Hi.",  # the first clip is one sentence, however short: the first sound comes soonest
-        "costs 1.5 dollars here, which is quite a lot really.",  # no split inside 1.5
-        "Ok. then a last long sentence to finish this.",  # a short sentence joins the next
+        "Hi. costs 1.5 dollars here, which is quite a lot really.",  # a very short first sentence takes the next
+        "Ok.",  # clip 2 is the next single sentence, never merged: it is made while clip 1 plays
+        "then a last long sentence to finish this.",
     ]
     assert speech_clips("no full stop") == ["no full stop"]
-    assert [c.strip() for c in speech_clips("A first sentence. a much longer second one here. ok.")] == [
-        "A first sentence.",
-        "a much longer second one here. ok.",  # a short last sentence joins the one before
-    ]
+
+
+LONG_FIRST = "A long enough first sentence to stand on its own. "
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A first sentence of 40+ characters is clip 1 alone; clip 2 is one sentence even when short.
+        (
+            LONG_FIRST + "Ok. Yes. and a final long sentence that ends it all.",
+            [LONG_FIRST.strip(), "Ok.", "Yes. and a final long sentence that ends it all."],
+        ),
+        # A short first sentence stays alone when taking the next would pass 160 characters.
+        ("Hi. " + "x" * 170 + ".", ["Hi.", "x" * 170 + "."]),
+        # From clip 3 on, a short last sentence joins the clip before it ...
+        (
+            LONG_FIRST + "second one. a third sentence that is long enough here. ok.",
+            [LONG_FIRST.strip(), "second one.", "a third sentence that is long enough here. ok."],
+        ),
+        # ... but never joins clip 2.
+        (LONG_FIRST + "second one. ok.", [LONG_FIRST.strip(), "second one.", "ok."]),
+        ("Short. Two.", ["Short. Two."]),
+    ],
+)
+def test_speech_clip_lengths_follow_the_rule(text, expected):
+    from clicky.controller import MAX_FIRST_CLIP_CHARS, MIN_CLIP_CHARS, speech_clips
+
+    assert (MIN_CLIP_CHARS, MAX_FIRST_CLIP_CHARS) == (40, 160)
+    clips = speech_clips(text)
+    assert "".join(clips) == text
+    assert [clip.strip() for clip in clips] == expected
 
 
 def test_kokoro_answers_are_spoken_sentence_by_sentence(qt_app, runner):
@@ -1604,7 +1685,7 @@ def test_kokoro_answers_are_spoken_sentence_by_sentence(qt_app, runner):
     wait_until(lambda: len(player.appended) == 2)
     spoken_text = plans[0].spoken_text
     assert services.spoken == [sentence.strip() for sentence in THREE_SENTENCES]
-    assert player.played == [b"wav:the first sentence is short."]
+    assert player.played == [b"wav:the first sentence is long enough to stand alone."]
     assert sum(player.clip_lengths) == len(spoken_text) and len(player.clip_lengths) == 3
     assert player.appended == [f"wav:{sentence.strip()}".encode() for sentence in THREE_SENTENCES[1:]]
     assert controller.state is CompanionState.RESPONDING

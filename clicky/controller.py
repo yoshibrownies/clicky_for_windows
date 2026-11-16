@@ -94,6 +94,28 @@ class VisualPlan:
 QUOTA_EXCEEDED_CODE = "quota_exceeded"  # ElevenLabs' error code when the monthly credits are used up
 ELEVENLABS_QUOTA_USED_UP = "elevenlabs credits are used up"
 
+# Yoshi's hard limit: never more than this from the end of the question to the first sound (or the answer shown).
+ANSWER_DEADLINE_SECONDS = 15.0
+# Said in the Windows voice at the deadline when not even one full sentence of the answer has arrived.
+HOLDING_LINE = "still thinking, one moment."
+# How often a wait re-reads the clock for the deadline (the wait itself ends the moment its result is ready).
+DEADLINE_CHECK_SECONDS = 0.1
+
+
+def last_sentence_end(text: str) -> int:
+    """Where the last complete sentence ends: just after a `.`, `!` or `?` followed by whitespace or the end of the
+    text, not inside a [TAG]. 0 if there is no complete sentence yet."""
+    end = 0
+    tag_depth = 0
+    for index, character in enumerate(text):
+        if character == "[":
+            tag_depth += 1
+        elif character == "]":
+            tag_depth = max(0, tag_depth - 1)
+        elif character in ".!?" and tag_depth == 0 and (index + 1 == len(text) or text[index + 1].isspace()):
+            end = index + 1
+    return end
+
 
 @dataclass(frozen=True)
 class CompanionReply:
@@ -108,6 +130,8 @@ class CompanionReply:
     remember: bool = False
     spoken_part_at: float | None = None  # monotonic time the spoken part was complete (for the timing log)
     audio_at: float | None = None  # monotonic time the voice was ready (or failed)
+    # The deadline came before the voice was ready: the Windows voice says it (or, with none, it is shown).
+    windows_voice: bool = False
 
 
 @dataclass
@@ -135,6 +159,7 @@ class _ReleaseMarker:
     """Put on the audio queue when the key is released; carries the screenshots taken at that moment."""
 
     screen_captures: tuple[ScreenCapture, ...]
+    question_ended_at: float  # monotonic time of the release: the answer deadline counts from here
 
 
 NOTHING_HEARD_MESSAGE = "didn't catch that — hold the keys while you talk."
@@ -256,6 +281,7 @@ class CompanionController(QObject):
     _reply_ready = Signal(object)
     _scene_streamed = Signal(int, str, str)  # generation, name, scene JSON
     _reply_complete = Signal(int, float)  # generation, monotonic time the stream ended
+    _holding_line = Signal(int)  # generation: the deadline came with no full sentence yet
     _interaction_failed = Signal(int, str)
     _nothing_heard = Signal(int)
     _processing_started = Signal(int)
@@ -301,8 +327,11 @@ class CompanionController(QObject):
         self._question_ended_at: float | None = None
         # (generation, spoken part, audio, first sound) waiting for "reply complete" to be logged as one line.
         self._answer_timing: tuple[int, float | None, float | None, float] | None = None
+        # The generation whose holding line may still be playing (stopped before its answer plays).
+        self._holding_generation: int | None = None
 
         self._reply_ready.connect(self._on_reply_ready)
+        self._holding_line.connect(self._on_holding_line)
         self._scene_streamed.connect(self._on_scene_streamed)
         self._reply_complete.connect(self._on_reply_complete)
         self._interaction_failed.connect(self._on_interaction_failed)
@@ -350,14 +379,14 @@ class CompanionController(QObject):
         if self.state is not CompanionState.LISTENING or self._audio_queue is None:
             return
         self._stop_microphone()
-        self._question_ended_at = self._monotonic()
+        question_ended_at = self._question_ended_at = self._monotonic()
         # Screenshots are taken on the GUI thread at the moment the user stops talking.
         try:
             screen_captures = tuple(self._capture_screens())
         except Exception:
             logger.exception("Screen capture failed; continuing without screenshots")
             screen_captures = ()
-        self._runner.call_soon(self._audio_queue.put_nowait, _ReleaseMarker(screen_captures))
+        self._runner.call_soon(self._audio_queue.put_nowait, _ReleaseMarker(screen_captures, question_ended_at))
         self._audio_queue = None
         self._set_state(CompanionState.PROCESSING)
 
@@ -368,7 +397,7 @@ class CompanionController(QObject):
         if not text:
             return
         self._abort_current_interaction()
-        self._question_ended_at = self._monotonic()
+        question_ended_at = self._question_ended_at = self._monotonic()
         self._generation += 1
         generation = self._generation
         self._set_state(CompanionState.PROCESSING)
@@ -379,7 +408,9 @@ class CompanionController(QObject):
         except Exception:
             logger.exception("Screen capture failed; continuing without screenshots")
             screen_captures = ()
-        self._interaction_future = self._runner.submit(self._run_typed_interaction(generation, text, screen_captures))
+        self._interaction_future = self._runner.submit(
+            self._run_typed_interaction(generation, text, screen_captures, question_ended_at)
+        )
 
     @Slot()
     def handle_push_to_talk_cancelled(self) -> None:
@@ -444,6 +475,7 @@ class CompanionController(QObject):
                 queued_item = await audio_queue.get()
                 if isinstance(queued_item, _ReleaseMarker):
                     screen_captures = queued_item.screen_captures
+                    question_ended_at = queued_item.question_ended_at
                     break
                 await session.send_audio(queued_item)
 
@@ -455,7 +487,7 @@ class CompanionController(QObject):
                 return
             self._partial_transcript.emit(generation, transcript)
 
-            await self._respond(generation, transcript, screen_captures)
+            await self._respond(generation, transcript, screen_captures, question_ended_at)
         except asyncio.CancelledError:
             raise
         except Exception as interaction_error:
@@ -465,12 +497,22 @@ class CompanionController(QObject):
             if session is not None:
                 await asyncio.shield(_cancel_quietly(session))
 
-    async def _respond(self, generation: int, transcript: str, screen_captures: Sequence[ScreenCapture]) -> None:
+    async def _respond(
+        self,
+        generation: int,
+        transcript: str,
+        screen_captures: Sequence[ScreenCapture],
+        question_ended_at: float,
+    ) -> None:
         """Ask the model, speak and show the answer. Shared by spoken and typed (follow-up chip) questions.
 
         Speech comes before the <scene> blocks, so the spoken part is complete at the first "<scene" (or at the end
         of the stream). The voice is fetched then and the reply played as soon as it is ready, while the scene
-        blocks keep streaming in; each one that completes after that goes out through `scene_arrived`."""
+        blocks keep streaming in; each one that completes after that goes out through `scene_arrived`.
+
+        Never more than ANSWER_DEADLINE_SECONDS after the question: if the spoken part isn't complete by then, the
+        answer is cut after its last full sentence and the Windows voice says it (no full sentence yet: the holding
+        line, then the answer when it is ready); if only the voice is late, the Windows voice says the answer."""
         build_request_body = build_openai_chat_request_body if is_openai_model(self.model) else build_chat_request_body
         request_body = build_request_body(
             model=self.model,
@@ -480,6 +522,7 @@ class CompanionController(QObject):
             screenshots=[(capture.jpeg_bytes, capture.label) for capture in screen_captures],
             user_transcript=transcript,
         )
+        deadline: float | None = question_ended_at + ANSWER_DEADLINE_SECONDS
         streaming = _StreamingReply()
         spoken_part_complete = asyncio.Event()
 
@@ -506,14 +549,7 @@ class CompanionController(QObject):
             finally:
                 spoken_part_complete.set()
 
-        reader = asyncio.ensure_future(read_stream())
-        try:
-            await spoken_part_complete.wait()
-            if streaming.scene_start is None:
-                await reader  # the spoken part ended with the stream; this re-raises a stream error
-            spoken_part_at = self._monotonic()
-            spoken_part = streaming.spoken_part
-
+        def plan_reply(spoken_part: str) -> tuple[str, PointTarget | None, tuple[ScreenVisualEvent, ...]]:
             visual_events: tuple[ScreenVisualEvent, ...] = ()
             if streaming.stop_reason == "refusal":
                 spoken_text, point_target = REFUSAL_SPOKEN_REPLY, None
@@ -521,25 +557,17 @@ class CompanionController(QObject):
                 spoken_text, point_target, visual_events = build_visual_plan(spoken_part, screen_captures)
             if not spoken_text:
                 spoken_text = "here you go." if visual_events else "hmm, i don't have anything to say to that."
+            return spoken_text, point_target, visual_events
 
-            # The voice is fetched once, with exactly these words (text after the first scene is never spoken),
-            # while the scene blocks go on streaming in the reader task.
-            speech_audio: bytes | None = None
-            speech_error: str | None = None
-            if self._skip_elevenlabs:
-                speech_error = ELEVENLABS_QUOTA_USED_UP
-            else:
-                try:
-                    speech_audio = await self._services.fetch_speech(spoken_text)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as tts_error:
-                    logger.warning("Text-to-speech failed: %s", tts_error)
-                    speech_error = str(tts_error)
-                    if QUOTA_EXCEEDED_CODE in speech_error:
-                        self._skip_elevenlabs = True
-            audio_at = self._monotonic()
-
+        def emit_reply(
+            spoken_part: str,
+            plan: tuple[str, PointTarget | None, tuple[ScreenVisualEvent, ...]],
+            speech_audio: bytes | None,
+            speech_error: str | None,
+            spoken_part_at: float,
+            windows_voice: bool = False,
+        ) -> None:
+            spoken_text, point_target, visual_events = plan
             # Scenes that finished streaming while the voice was being made go straight into the plan.
             arrived_scenes = streaming.complete_scenes()
             visual_events = tuple(
@@ -563,9 +591,72 @@ class CompanionController(QObject):
                     remembered_text=extract_scene_blocks(spoken_part)[0],
                     remember=streaming.stop_reason != "refusal",
                     spoken_part_at=spoken_part_at,
-                    audio_at=audio_at,
+                    audio_at=self._monotonic(),
+                    windows_voice=windows_voice,
                 )
             )
+
+        reader = asyncio.ensure_future(read_stream())
+        spoken_part_waiter = asyncio.ensure_future(spoken_part_complete.wait())
+        speech_task: asyncio.Future | None = None
+        cut_at: int | None = None  # where the deadline cut the spoken part
+        try:
+            if not await self._wait_until_deadline(spoken_part_waiter, deadline):
+                # The deadline came first; the spoken part so far has no <scene yet, so all of it is speech.
+                sentence_end = last_sentence_end(streaming.text)
+                if sentence_end > 0:
+                    cut_at = sentence_end
+                    cut_part = streaming.text[:sentence_end]
+                    logger.info(
+                        "answer cut off at %.0f s: speaking the first %d chars (up to the last full sentence) "
+                        "with the Windows voice",
+                        ANSWER_DEADLINE_SECONDS,
+                        len(cut_part),
+                    )
+                    emit_reply(cut_part, plan_reply(cut_part), None, None, self._monotonic(), windows_voice=True)
+                else:
+                    logger.info(
+                        "no full sentence by %.0f s: saying the holding line, the answer follows when ready",
+                        ANSWER_DEADLINE_SECONDS,
+                    )
+                    self._holding_line.emit(generation)
+                    deadline = None  # the holding line counts as starting: the answer plays whenever it's ready
+                    await spoken_part_waiter
+
+            if cut_at is None:
+                if streaming.scene_start is None:
+                    await reader  # the spoken part ended with the stream; this re-raises a stream error
+                spoken_part_at = self._monotonic()
+                spoken_part = streaming.spoken_part
+                plan = plan_reply(spoken_part)
+
+                # The voice is fetched once, with exactly these words (text after the first scene is never spoken),
+                # while the scene blocks go on streaming in the reader task.
+                speech_audio: bytes | None = None
+                speech_error: str | None = None
+                windows_voice = False
+                if self._skip_elevenlabs:
+                    speech_error = ELEVENLABS_QUOTA_USED_UP
+                else:
+                    speech_task = asyncio.ensure_future(self._services.fetch_speech(plan[0]))
+                    if await self._wait_until_deadline(speech_task, deadline):
+                        try:
+                            speech_audio = speech_task.result()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as tts_error:
+                            logger.warning("Text-to-speech failed: %s", tts_error)
+                            speech_error = str(tts_error)
+                            if QUOTA_EXCEEDED_CODE in speech_error:
+                                self._skip_elevenlabs = True
+                    else:
+                        speech_task.cancel()
+                        windows_voice = True
+                        logger.info(
+                            "answer cut off at %.0f s: the voice wasn't ready, the Windows voice says the answer",
+                            ANSWER_DEADLINE_SECONDS,
+                        )
+                emit_reply(spoken_part, plan, speech_audio, speech_error, spoken_part_at, windows_voice)
 
             try:
                 await reader  # the remaining scene blocks, each sent on as it completes
@@ -573,20 +664,39 @@ class CompanionController(QObject):
                 raise
             except Exception as stream_error:
                 logger.warning("The reply stream failed after the spoken part: %s", stream_error)
+            if cut_at is not None:
+                cut_text = extract_scene_blocks(streaming.spoken_part[cut_at:])[0].strip()
+                logger.info("Not spoken (after the cut-off): %r", cut_text[:200])
             if streaming.scene_start is not None:
                 ignored_text = extract_scene_blocks(streaming.text[streaming.scene_start :])[0].strip()
                 if ignored_text:
                     logger.debug("Ignoring text after the first scene block: %r", ignored_text[:200])
             self._reply_complete.emit(generation, self._monotonic())
         finally:
-            if not reader.done():
-                reader.cancel()
+            for task in (reader, spoken_part_waiter, speech_task):
+                if task is not None and not task.done():
+                    task.cancel()
+
+    async def _wait_until_deadline(self, future: asyncio.Future, deadline: float | None) -> bool:
+        """Wait for `future` until `deadline` (monotonic; None waits as long as it takes). Returns whether it's done.
+
+        The clock is re-read every DEADLINE_CHECK_SECONDS, so an injected clock (tests) moves the deadline; the wait
+        still ends the moment `future` does, and `future` is left running when the deadline passes."""
+        if deadline is None:
+            await asyncio.wait({future})
+            return True
+        while not future.done():
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.wait({future}, timeout=min(remaining, DEADLINE_CHECK_SECONDS))
+        return True
 
     async def _run_typed_interaction(
-        self, generation: int, text: str, screen_captures: tuple[ScreenCapture, ...]
+        self, generation: int, text: str, screen_captures: tuple[ScreenCapture, ...], question_ended_at: float
     ) -> None:
         try:
-            await self._respond(generation, text, screen_captures)
+            await self._respond(generation, text, screen_captures, question_ended_at)
         except asyncio.CancelledError:
             raise
         except Exception as interaction_error:
@@ -643,16 +753,39 @@ class CompanionController(QObject):
             completed_at - question_ended_at,
         )
 
+    @Slot(int)
+    def _on_holding_line(self, generation: int) -> None:
+        """The deadline came with no full sentence yet: say the holding line in the Windows voice (or show it).
+
+        Clicky stays PROCESSING, so the line ending changes nothing and Esc still drops the coming answer; the line is
+        not part of the answer and never goes into the history."""
+        if not self._is_current(generation) or self.state is not CompanionState.PROCESSING:
+            return
+        speak_text = getattr(self._player, "speak_text", None)
+        if speak_text is None:
+            self.notice.emit(HOLDING_LINE)
+            return
+        self._holding_generation = generation
+        speak_text(HOLDING_LINE)
+
     @Slot(object)
     def _on_reply_ready(self, reply: CompanionReply) -> None:
         if not self._is_current(reply.generation):
             return
+        if self._holding_generation == reply.generation:
+            # The holding line may still be playing. Stop it now, while still PROCESSING: the "finished" a player
+            # reports for it must not end (and save) the answer that starts below.
+            self._holding_generation = None
+            self._player.stop()
         # "First sound" is now: playback (or, with no voice, the answer shown as text) starts in this call.
         self._answer_timing = (reply.generation, reply.spoken_part_at, reply.audio_at, self._monotonic())
         self.reply_text_changed.emit(reply.spoken_text)
         speak_text = getattr(self._player, "speak_text", None)
-        # No ElevenLabs audio but a voice error: the Windows voice says it instead (if the player has one).
-        use_windows_voice = reply.speech_audio is None and bool(reply.speech_error) and speak_text is not None
+        # No Kokoro/ElevenLabs audio because of a voice error, or because the deadline came first: the Windows voice
+        # says it instead (if the player has one).
+        use_windows_voice = (
+            reply.speech_audio is None and (bool(reply.speech_error) or reply.windows_voice) and speak_text is not None
+        )
         has_voice = reply.speech_audio is not None or use_windows_voice
         self.visuals_ready.emit(VisualPlan(reply.spoken_text, reply.visual_events, has_voice))
         if reply.point_target is not None:

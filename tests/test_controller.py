@@ -1038,3 +1038,231 @@ def test_answer_timing_is_logged(qt_app, runner, caplog):
     assert len(lines) == 1
     spoken_part, audio, first_sound, complete = (float(value) for value in lines[0].groups())
     assert spoken_part <= audio <= first_sound <= complete
+
+
+# ---------- never more than 15 seconds ----------
+
+
+class FakeClock:
+    """A monotonic clock the test moves by hand (read from both the GUI and the asyncio thread)."""
+
+    def __init__(self, now: float = 0.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class WaitingGatedServices(GatedStreamServices):
+    """GatedStreamServices that says when the controller has read every early chunk and the stream is held."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.holding = False
+
+    async def stream_reply(self, request_body):
+        self.request_bodies.append(request_body)
+        for chunk in self.reply_chunks:
+            yield TextDelta(chunk)
+        self.holding = True  # the generator only resumes here once the controller has taken the last chunk
+        await self.release.wait()
+        for chunk in self.late_chunks:
+            yield TextDelta(chunk)
+        self.finished = True
+        yield StreamFinished(self.stop_reason)
+
+
+def clocked_controller(runner, services, player=None):
+    clock = FakeClock()
+    player = player if player is not None else SpeakingPlayer()
+    controller = CompanionController(
+        runner=runner,
+        services=services,
+        microphone_factory=FakeMicrophone,
+        capture_screens=lambda: [PRIMARY],
+        player=player,
+        model="m",
+        effort="low",
+        monotonic=clock,
+    )
+    notices: list[str] = []
+    plans: list = []
+    controller.notice.connect(notices.append)
+    controller.visuals_ready.connect(plans.append)
+    return controller, player, clock, notices, plans
+
+
+def test_cut_off_speaks_up_to_the_last_full_sentence_at_15_s(qt_app, runner, caplog):
+    from clicky.controller import ANSWER_DEADLINE_SECONDS
+
+    caplog.set_level("INFO", logger="clicky.controller")
+    services = WaitingGatedServices(reply_chunks=("One. Two three",), late_chunks=(" four.",))
+    controller, player, clock, _, plans = clocked_controller(runner, services)
+    ask(controller)
+    wait_until(lambda: services.holding)
+    assert plans == [] and player.spoken_texts == []  # nothing before the deadline
+    clock.now = ANSWER_DEADLINE_SECONDS + 0.1
+    wait_until(lambda: plans)
+    assert plans[0].spoken_text == "One."
+    assert player.spoken_texts == ["One."] and player.played == []
+    assert services.spoken == []  # no voice was made for a cut answer
+    assert controller.state is CompanionState.RESPONDING
+
+    runner.call_soon(services.release.set)
+    wait_until(lambda: services.finished)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    assert len(plans) == 1 and player.spoken_texts == ["One."]  # text after the cut is never spoken
+    cut_logs = [record.getMessage() for record in caplog.records if "cut" in record.getMessage()]
+    assert cut_logs and any("Two three four." in message for message in cut_logs)  # what was cut is logged
+    controller.handle_playback_finished()
+    assert len(controller.history) == 1
+    remembered = controller.history.as_messages()[-1]["content"]
+    assert remembered.startswith("One.") and "Two" not in remembered
+
+
+def test_holding_line_when_no_sentence_is_ready_then_the_answer_follows_once(qt_app, runner):
+    from clicky.controller import ANSWER_DEADLINE_SECONDS, HOLDING_LINE
+
+    assert HOLDING_LINE == "still thinking, one moment."
+    services = WaitingGatedServices(reply_chunks=("One two",), late_chunks=(" three.",))
+    controller, player, clock, notices, plans = clocked_controller(runner, services)
+    ask(controller)
+    wait_until(lambda: services.holding)
+    clock.now = ANSWER_DEADLINE_SECONDS + 0.1
+    wait_until(lambda: player.spoken_texts)
+    assert player.spoken_texts == [HOLDING_LINE]
+    assert plans == [] and controller.state is CompanionState.PROCESSING
+    controller.handle_playback_finished()  # the holding line ends before the answer is ready: nothing is saved
+    assert len(controller.history) == 0 and controller.state is CompanionState.PROCESSING
+
+    runner.call_soon(services.release.set)
+    wait_until(lambda: plans)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    assert len(plans) == 1 and plans[0].spoken_text == "One two three."
+    assert player.spoken_texts == [HOLDING_LINE] and player.played == [b"mp3"]  # the answer plays normally
+    assert controller.state is CompanionState.RESPONDING and notices == []
+    controller.handle_playback_finished()
+    assert len(controller.history) == 1
+    assert HOLDING_LINE not in controller.history.as_messages()[-1]["content"]
+
+
+class VoiceOutputLikePlayer(SpeakingPlayer):
+    """Like VoiceOutput: starting either voice, or stop(), reports "finished" for whatever was still playing."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_finished = None
+        self.playing = False
+
+    def _end_current(self) -> None:
+        if self.playing:
+            self.playing = False
+            self.on_finished()
+
+    def play(self, mp3_audio: bytes) -> None:
+        self._end_current()
+        super().play(mp3_audio)
+        self.playing = True
+
+    def speak_text(self, text: str) -> None:
+        self._end_current()
+        super().speak_text(text)
+        self.playing = True
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self._end_current()
+
+
+def test_the_holding_line_still_playing_never_ends_the_answer(qt_app, runner):
+    from clicky.controller import ANSWER_DEADLINE_SECONDS
+
+    services = WaitingGatedServices(reply_chunks=("One two",), late_chunks=(" three.",))
+    player = VoiceOutputLikePlayer()
+    controller, player, clock, _, plans = clocked_controller(runner, services, player=player)
+    player.on_finished = controller.handle_playback_finished
+    ask(controller)
+    wait_until(lambda: services.holding)
+    clock.now = ANSWER_DEADLINE_SECONDS + 0.1
+    wait_until(lambda: player.spoken_texts)
+    runner.call_soon(services.release.set)  # the answer is ready while the holding line is still being said
+    wait_until(lambda: player.played)
+    assert player.played == [b"mp3"] and player.playing
+    assert len(controller.history) == 0 and controller.state is CompanionState.RESPONDING
+    controller.handle_playback_finished()
+    assert len(controller.history) == 1
+
+
+def test_slow_speech_audio_falls_back_to_the_windows_voice_at_15_s(qt_app, runner):
+    from clicky.controller import ANSWER_DEADLINE_SECONDS
+
+    services = WaitingGatedServices(
+        reply_chunks=("Click save. ", '<scene name="a">'), late_chunks=("{}</scene>",), speech_gate=True
+    )
+    controller, player, clock, _, plans = clocked_controller(runner, services)
+    ask(controller)
+    clock.now = 2.0
+    wait_until(lambda: services.spoken)  # spoken part done, the voice is being made
+    assert plans == []
+    clock.now = ANSWER_DEADLINE_SECONDS + 0.1
+    wait_until(lambda: plans)
+    assert plans[0].spoken_text == "Click save." and plans[0].has_audio
+    assert player.spoken_texts == ["Click save."] and player.played == []
+
+    runner.call_soon(services.speech_release.set)  # the voice arrives late: it is not played
+    runner.call_soon(services.release.set)
+    wait_until(lambda: services.finished)
+    wait_until(lambda: runner.in_flight_count == 0)
+    QCoreApplication.processEvents()
+    assert player.played == [] and len(plans) == 1
+
+
+def test_fast_answers_are_unaffected(qt_app, runner):
+    services = FakeServices()
+    controller, player, clock, notices, plans = clocked_controller(runner, services)
+    ask(controller)
+    clock.now = 3.0
+    wait_until(lambda: player.played)
+    assert player.played == [b"mp3"] and player.spoken_texts == []  # no holding line, normal audio
+    assert notices == [] and len(plans) == 1
+
+
+def test_with_no_voice_at_all_the_cut_answer_is_shown_by_the_deadline(qt_app, runner):
+    from clicky.controller import ANSWER_DEADLINE_SECONDS
+
+    services = WaitingGatedServices(reply_chunks=("One! Two three",), late_chunks=(" four.",))
+    controller, player, clock, notices, plans = clocked_controller(runner, services, player=FakePlayer())
+    ask(controller)
+    wait_until(lambda: services.holding)
+    clock.now = ANSWER_DEADLINE_SECONDS + 0.1
+    wait_until(lambda: notices)
+    assert notices == ["One!"] and controller.state is CompanionState.IDLE
+    runner.call_soon(services.release.set)
+    wait_until(lambda: runner.in_flight_count == 0)
+
+
+def test_a_typed_question_has_the_same_deadline(qt_app, runner):
+    from clicky.controller import ANSWER_DEADLINE_SECONDS
+
+    services = WaitingGatedServices(reply_chunks=("Yes. And",), late_chunks=(" more.",))
+    controller, player, clock, _, plans = clocked_controller(runner, services)
+    controller.ask_typed("why?")
+    wait_until(lambda: services.holding)
+    clock.now = ANSWER_DEADLINE_SECONDS + 0.1
+    wait_until(lambda: plans)
+    assert player.spoken_texts == ["Yes."]
+    runner.call_soon(services.release.set)
+    wait_until(lambda: runner.in_flight_count == 0)
+
+
+def test_last_sentence_end_ignores_full_stops_inside_tags():
+    from clicky.controller import last_sentence_end
+
+    assert last_sentence_end("One. Two three") == 4
+    assert last_sentence_end("One two") == 0
+    assert last_sentence_end("Is it? Yes!") == 11
+    assert last_sentence_end("costs 1.5 dollars") == 0
+    assert last_sentence_end("see [CARD:step one. then two") == 0
+    assert last_sentence_end("see [CARD:a. b] now. and") == 20

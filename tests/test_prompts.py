@@ -292,3 +292,19 @@ def test_examples_average_at_least_one_visual_per_sentence():
         sentences = [part for part in re.split(r"[.?!]\s", reply.spoken_text) if part.strip()]
         visuals = [e for e in reply.events if e.kind in drawn]
         assert len(visuals) >= len(sentences) - 1, (len(visuals), len(sentences), ex[:60])
+
+
+def test_an_example_step_skips_its_sub_line_and_still_has_a_resolving_sketch():
+    from clicky.icons import find_icon, icon_subpaths
+    from clicky.visuals import parse_visual_reply
+
+    steps = [e for ex in _prompt_examples() for e in parse_visual_reply(ex).events if e.kind == "step"]
+    skipped = [e.text.split("|") for e in steps if e.text.split("|")[1] == ""]
+    assert skipped and all(icon_subpaths(find_icon(parts[2])) for parts in skipped)
+    assert "[STEP:text||sketch]" in COMPANION_SYSTEM_PROMPT
+
+
+def test_prompt_makes_one_rule_for_step_drawings_and_full_animations():
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    assert "give each step its own drawing" in lowered
+    assert "prefer a short drawing" in lowered and "only when the motion needs more" in lowered

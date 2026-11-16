@@ -1,3 +1,5 @@
+import re
+
 from clicky.prompts import COMPANION_SYSTEM_PROMPT
 
 
@@ -175,7 +177,7 @@ def test_prompt_limits_match_the_parser():
 def test_example_steps_rings_links_parse_and_use_real_icons():
     import re
 
-    from clicky.icons import ICON_NAMES
+    from clicky.icons import find_icon, icon_subpaths
     from clicky.visuals import parse_visual_reply
 
     examples = re.findall(r'^- user asks[^"]*"(.*)"\s*$', COMPANION_SYSTEM_PROMPT, flags=re.MULTILINE)
@@ -184,7 +186,7 @@ def test_example_steps_rings_links_parse_and_use_real_icons():
     assert {"step", "ring", "link"} <= kinds
     for e in events:
         if e.kind == "step" and e.text.split("|")[2] and not e.text.split("|")[2].startswith("path:"):
-            assert e.text.split("|")[2] in ICON_NAMES
+            assert icon_subpaths(find_icon(e.text.split("|")[2])), e.text
 
 
 def test_an_example_uses_a_still_scene_as_a_node_map():
@@ -221,3 +223,72 @@ def test_note_bullet_leaves_steps_to_step_and_link_bullet_gives_pixel_coordinate
 def test_card_items_are_marked_with_highlight_or_ring_never_screen_marks():
     rule = next(line for line in COMPANION_SYSTEM_PROMPT.splitlines() if "never use UNDERLINE, CIRCLE or POINT" in line)
     assert "HIGHLIGHT" in rule and "[RING" in rule
+
+
+def _prompt_examples() -> list[str]:
+    return re.findall(r'^- user asks[^"]*"(.*)"\s*$', COMPANION_SYSTEM_PROMPT, flags=re.MULTILINE)
+
+
+def test_prompt_teaches_each_short_drawing_tag_with_an_example():
+    from clicky.visuals import MAX_MOTIONS
+
+    for tag in ("[MERGE:", "[SPLIT:", "[EXCHANGE:", "[CHANGE:", "[COMPARE:"):
+        assert COMPANION_SYSTEM_PROMPT.count(tag) >= 2, tag
+    assert f"up to {MAX_MOTIONS} short drawings" in COMPANION_SYSTEM_PROMPT.lower()
+
+
+def test_prompt_asks_for_a_visual_after_every_sentence_and_sketches_on_every_step():
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    assert "every sentence" in lowered and "every step" in lowered and "sketch" in lowered
+
+
+def test_prompt_does_not_ask_for_shorter_answers():
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    assert "fewer words" not in lowered and "shorter" not in lowered
+    assert "4 to 8 sentences" in lowered  # the amount of talk is unchanged
+
+
+def test_example_steps_all_have_sketches_that_resolve_to_icons():
+    from clicky.icons import find_icon, icon_subpaths
+    from clicky.visuals import parse_visual_reply
+
+    steps = [e for ex in _prompt_examples() for e in parse_visual_reply(ex).events if e.kind == "step"]
+    assert len(steps) >= 6
+    for step in steps:
+        sketch = step.text.split("|")[2]
+        assert sketch, step.text
+        assert sketch.startswith("path:") or icon_subpaths(find_icon(sketch)), step.text
+
+
+def test_every_short_drawing_example_expands_to_a_scene():
+    from clicky.motions import expand_motion
+    from clicky.visuals import parse_visual_reply
+
+    seen = set()
+    for ex in _prompt_examples():
+        for e in parse_visual_reply(ex).events:
+            if e.kind == "motion":
+                assert expand_motion(e.label, e.text) is not None, e.text
+                seen.add(e.label)
+    assert seen == {"merge", "split", "exchange", "change", "compare"}
+
+
+def test_examples_include_a_code_motion_with_a_link_and_a_second_card():
+    from clicky.visuals import parse_visual_reply
+
+    kinds_per_example = [{e.kind for e in parse_visual_reply(ex).events} for ex in _prompt_examples()]
+    assert any({"motion", "link"} <= kinds for kinds in kinds_per_example)
+    assert any({"motion", "card"} <= kinds for kinds in kinds_per_example)
+
+
+def test_examples_average_at_least_one_visual_per_sentence():
+    from clicky.visuals import parse_visual_reply
+
+    drawn = {"motion", "step", "animate", "diagram", "underline", "circle", "ring", "link", "highlight", "point"}
+    for ex in _prompt_examples():
+        if not any(tag in ex for tag in ("[MERGE:", "[EXCHANGE:", "[STEP:", "[CHANGE:")):
+            continue  # the older examples keep their own rhythm
+        reply = parse_visual_reply(ex)
+        sentences = [part for part in re.split(r"[.?!]\s", reply.spoken_text) if part.strip()]
+        visuals = [e for e in reply.events if e.kind in drawn]
+        assert len(visuals) >= len(sentences) - 1, (len(visuals), len(sentences), ex[:60])

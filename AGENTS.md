@@ -54,3 +54,7 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
 - Steps, rings, links, cards: the prompt teaches `[STEP:]`, `[RING:]`, `[LINK:]`, `[CARD:]` and `|wide`; the STEP/LINK/RING/CARD limits
   (`MAX_STEPS`, `MAX_LINKS`, `MAX_RINGS`, `MAX_CARDS`) in `visuals.py` must match the prompt's stated limits (tested).
   Design: `docs/superpowers/specs/2026-11-09-steps-links-rings-cards-design.md`.
+- Draw throughout: the prompt teaches short drawing tags (`MERGE`/`SPLIT`/`EXCHANGE`/`CHANGE`/`COMPARE`, `motions.py`, up to `MAX_MOTIONS` (6), separate
+  from full scenes), a sketch on every STEP (any 1-3 words; `icons.find_icon` picks from the Lucide library) and a visual after every
+  sentence, all without shortening speech; answers start within 15 s (`ANSWER_DEADLINE_SECONDS`). Every prompt example and sketch word is
+  tested. Design: `docs/superpowers/specs/2026-11-09-draw-more-talk-less-design.md`.

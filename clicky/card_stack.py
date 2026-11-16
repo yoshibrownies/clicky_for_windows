@@ -197,17 +197,24 @@ class CardStack(QObject):
         return False
 
     def drop_pending(self, after: float) -> None:
-        for card in self._in_use_cards():
+        for card in self._cards:  # every card, in use or not: nothing of a finished reply may keep a faint panel
             card.drop_pending(after)
 
+    def _card_with_pending(self) -> LessonCard | None:
+        return next((card for card in reversed(self._in_use_cards()) if card.has_pending()), None)
+
     def highlight(self, label: str) -> None:
-        self._current().highlight(label)
+        for card in reversed(self._in_use_cards()):
+            if card.has_animation_label(label):
+                card.highlight(label)
+                return
+        (self._card_with_pending() or self._current()).highlight(label)
 
     def _card_with(self, item: str) -> LessonCard:
         for card in reversed(self._cards[: self._in_use]):
             if match_item(item, card.items()) is not None:
                 return card
-        return self._current()
+        return self._card_with_pending() or self._current()
 
     def ring(self, item: str) -> None:
         self._join_queue(self._card_with(item)).ring(item)

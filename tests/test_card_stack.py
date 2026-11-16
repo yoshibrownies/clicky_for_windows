@@ -315,3 +315,20 @@ def test_stack_fills_and_drops_pending_animations_on_the_card_that_holds_them(qt
     stack.drop_pending(time.monotonic() + 1)
     assert [kind for kind, _ in second.content_blocks()] == []
     assert stack.fill_animation("spin", tiny_scene()) is False
+
+
+def test_stack_routes_a_waiting_ring_to_the_card_holding_the_placeholder(qt_app):
+    from tests.test_lesson_card import tiny_scene
+
+    stack = make_stack()
+    stack.add_note("first")
+    stack.open_card("second")
+    stack.reserve_animation("roll")
+    stack.open_card("third")
+    stack.add_note("third note")
+    stack.ring("ball")
+    first, second, third = stack.cards()[:3]
+    assert second.content_blocks()[-1] == ("ring", "ball")
+    assert not any(kind == "ring" for kind, _ in third.content_blocks())
+    stack.fill_animation("roll", tiny_scene())
+    assert second._blocks[-1].target is not None

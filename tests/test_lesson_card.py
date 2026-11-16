@@ -762,3 +762,86 @@ def test_unfilled_placeholder_is_dropped_and_the_gap_closes(qt_app):
         assert [b.kind for b in card._blocks] == ["note"] and card._blocks_height() < before
     finally:
         card.discard()
+
+
+def _ring_target_label(card):
+    rings = [b for b in card._blocks if b.kind == "ring"]
+    target = rings[0].target if rings else None
+    return None if target is None else target[1]
+
+
+def test_ring_waits_for_a_scene_on_its_way_then_targets_its_object(qt_app):
+    card = make_card()
+    try:
+        card.add_note("first")
+        card.reserve_animation("roll")
+        card.ring("ball")
+        ring = card._blocks[-1]
+        assert ring.waiting and ring.reveal_seconds == 0 and card._resolve("ball") is None
+        card.add_note("after")
+        assert card._blocks[-1].starts_at <= ring.starts_at + 0.01  # it didn't hold the queue
+        assert card._ring_rects(time.monotonic() + 1) == []  # nothing drawn, nothing cached
+        assert not ring.target_resolved
+        card.fill_animation("roll", tiny_scene())
+        assert not ring.waiting and ring.target_resolved and _ring_target_label(card) == "ball"
+        assert card._ring_rects(time.monotonic() + 0.01)
+    finally:
+        card.discard()
+
+
+def test_ring_keeps_waiting_while_other_slots_remain_and_goes_when_none_do(qt_app):
+    card = make_card()
+    try:
+        card.reserve_animation("a")
+        card.reserve_animation("b")
+        card.ring("zzz thing")
+        card.fill_animation("a", tiny_scene())
+        assert [b.kind for b in card._blocks] == ["animation", "pending", "ring"]
+        card.drop_pending(time.monotonic())
+        assert [b.kind for b in card._blocks] == ["animation"]
+    finally:
+        card.discard()
+
+
+def test_ring_on_an_existing_item_does_not_wait(qt_app):
+    card = make_card()
+    try:
+        card.add_note("first note")
+        card.reserve_animation("roll")
+        card.ring("first note")
+        assert not card._blocks[-1].waiting and card._blocks[-1].reveal_seconds > 0
+    finally:
+        card.discard()
+
+
+def test_highlight_waits_for_a_scene_on_its_way(qt_app):
+    card = make_card()
+    try:
+        card.play_animation(tiny_scene())
+        card.reserve_animation("roll")
+        card.highlight("ghost")
+        assert card.highlighted_label is None
+        card.fill_animation("roll", tiny_scene())
+        assert card.highlighted_label is None  # the new scene has no "ghost": still nothing
+        card.reserve_animation("more")
+        card.highlight("ball")  # the first animation has "ball": no waiting
+        assert card.highlighted_label == "ball"
+        card._highlight = None
+        card.reserve_animation("late")
+        card.highlight("zed")
+        card.drop_pending(time.monotonic())
+        assert card.highlighted_label is None and card._waiting_highlight is None
+    finally:
+        card.discard()
+
+
+def test_highlight_lands_on_the_scene_that_arrives(qt_app):
+    card = make_card()
+    try:
+        card.reserve_animation("roll")
+        card.highlight("ball")
+        assert card.highlighted_label is None
+        card.fill_animation("roll", tiny_scene())
+        assert card.highlighted_label == "ball" and card._highlight[2] is card._blocks[0]
+    finally:
+        card.discard()

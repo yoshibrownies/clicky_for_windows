@@ -176,6 +176,7 @@ class _Block:
     link_emitted: bool = False
     failure_logged: bool = False  # a ring or link that fails is logged once, not every frame
     label_rects: dict[str, QRectF] | None = None  # animation: object bounds relative to the block's top
+    waiting: bool = False  # a ring whose object may be in a scene still on its way: draws once it arrives
 
     def progress(self, now: float) -> float:
         if self.reveal_seconds <= 0:
@@ -250,6 +251,7 @@ class LessonCard(QWidget):
         self._scene_painter = ScenePainter()
         # (label, start time, animation block): a ring around a named object in that animation, following it.
         self._highlight: tuple[str, float, _Block] | None = None
+        self._waiting_highlight: str | None = None  # a highlight waiting for a scene still on its way
         self._measure_painter: ScenePainter | None = None  # finds scene objects in blocks not painted yet
         self._stroke_seed = 0
         self._hold_until = 0.0  # no block starts before this (another card's writing comes first)
@@ -367,8 +369,15 @@ class LessonCard(QWidget):
     def ring(self, item: str) -> None:
         """Circle a step, note or scene object in green once everything before it is written."""
         item = " ".join(item.split())
-        if self._accepting and item:
-            self._append_stroke("ring", item, RING_DRAW_SECONDS, None)
+        if not (self._accepting and item):
+            return
+        if self._resolve(item) is None and self._has_pending():
+            # Maybe it is an object of a scene still on its way: wait for it, drawing nothing and holding nothing.
+            block = _Block("ring", item, self._next_start(), 0.0, 0.0, [], seed=self._stroke_seed, waiting=True)
+            self._stroke_seed += 1
+            self._append(block)
+            return
+        self._append_stroke("ring", item, RING_DRAW_SECONDS, None)
 
     def link(self, item: str, box: tuple[int, int, int, int]) -> None:
         """When its turn comes, ask for a line from `item` to `box` (global logical px) via `link_started`."""
@@ -457,6 +466,8 @@ class LessonCard(QWidget):
 
     def _stroke_target(self, block: _Block) -> tuple[_Block, str] | None:
         """What a ring or link names, resolved once when its turn comes (None: names nothing)."""
+        if block.waiting:
+            return None
         if not block.target_resolved:
             block.target, block.target_resolved = self._resolve(block.text), True
         return block.target
@@ -523,8 +534,40 @@ class LessonCard(QWidget):
             return
         self._append(_Block("pending", name, self._next_start(), 0.0, ANIMATION_BLOCK_HEIGHT, []))
 
-    def has_pending(self, name: str) -> bool:
-        return any(block.kind == "pending" and block.text == name for block in self._blocks)
+    def has_pending(self, name: str | None = None) -> bool:
+        """A slot is kept for a scene still on its way (for `name`, or for any scene)."""
+        return any(block.kind == "pending" and name in (None, block.text) for block in self._blocks)
+
+    def _has_pending(self) -> bool:
+        return self.has_pending()
+
+    def has_animation_label(self, label: str) -> bool:
+        return any(block.scene is not None and block.scene.has_label(label) for block in self._blocks)
+
+    def _settle_waiting(self, now: float) -> None:
+        """After a slot was filled or dropped: waiting rings and a waiting highlight draw if their object arrived,
+        keep waiting while slots remain, and are dropped silently once none is left."""
+        pending = self._has_pending()
+        for block in list(self._blocks):
+            if block.kind != "ring" or not block.waiting:
+                continue
+            target = self._resolve(block.text)
+            if target is not None:
+                block.waiting, block.target, block.target_resolved = False, target, True
+                block.starts_at, block.reveal_seconds = now, RING_DRAW_SECONDS
+            elif not pending:
+                self._blocks.remove(block)
+        label = self._waiting_highlight
+        if label is not None:
+            animation = next(
+                (b for b in reversed(self._blocks) if b.kind == "animation" and b.scene and b.scene.has_label(label)),
+                None,
+            )
+            if animation is not None:
+                self._waiting_highlight = None
+                self._highlight = (label, max(now, animation.starts_at), animation)
+            elif not pending:
+                self._waiting_highlight = None
 
     def fill_animation(self, name: str, scene: Scene | None) -> bool:
         """The scene arrived: the newest slot kept for `name` becomes an animation that starts now."""
@@ -538,16 +581,19 @@ class LessonCard(QWidget):
                 if self._fade_at is not None and now < self._fade_at:
                     play_end = now + max(ANIMATION_REVEAL_SECONDS, scene.duration)
                     self._fade_at = max(self._fade_at, play_end + self._linger_seconds)
+                self._settle_waiting(now)
                 self._timer.start(FRAME_INTERVAL_MS)
                 self.update()
                 return True
         return False
 
     def drop_pending(self, after: float) -> None:
-        """Remove slots still unfilled at time `after` (monotonic); the card's content closes up."""
-        kept = [block for block in self._blocks if not (block.kind == "pending" and block.starts_at <= after)]
+        """Remove every slot still unfilled (started or not; `after` is when it was decided, monotonic); the card's
+        content closes up, and rings or a highlight that were waiting for those scenes go with them."""
+        kept = [block for block in self._blocks if block.kind != "pending"]
         if len(kept) != len(self._blocks):
             self._blocks = kept
+            self._settle_waiting(after)
             height = self._content_height()
             if height < self.height():
                 self.resize(self.width(), height)
@@ -648,7 +694,12 @@ class LessonCard(QWidget):
         animations = [block for block in reversed(self._blocks) if block.kind == "animation"]
         animation = next((block for block in animations if block.scene and block.scene.has_label(label)), None)
         animation = animation or (animations[0] if animations else None)
-        if not self._accepting or not label or animation is None:
+        if not self._accepting or not label:
+            return
+        if self._has_pending() and not (animation and animation.scene and animation.scene.has_label(label)):
+            self._waiting_highlight = label  # its object may be in a scene still on its way
+            return
+        if animation is None:
             return
         self._highlight = (label, max(time.monotonic(), animation.starts_at), animation)
         self._timer.start(FRAME_INTERVAL_MS)
@@ -840,6 +891,7 @@ class LessonCard(QWidget):
         self._glide.stop()
         self.unsetCursor()
         self._highlight = None
+        self._waiting_highlight = None
         self._stroke_seed = 0
         self._hold_until = 0.0
         self._title = DEFAULT_TITLE

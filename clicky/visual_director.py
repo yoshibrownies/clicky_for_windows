@@ -74,7 +74,7 @@ class VisualDirector(QObject):
     def start(self, plan) -> None:
         """Begin a new reply's visuals. `plan` is a controller.VisualPlan."""
         self._stop_timer()
-        self._grace_timer.stop()
+        self._drop_unfilled()
         self._reserved = set()
         self._early_scenes = {}
         self._expected = {event.label for event in plan.events if event.kind == "animate" and not event.text}
@@ -97,10 +97,18 @@ class VisualDirector(QObject):
         for event in self._timeline.due(progress):
             self._dispatch(event)
 
+    def _drop_unfilled(self) -> None:
+        """Stop waiting for scenes: slots still unfilled go at once."""
+        self._grace_timer.stop()
+        try:
+            self._drop_pending(time.monotonic())
+        except Exception:
+            logger.exception("Dropping unfilled animation slots failed")
+
     def cancel(self) -> None:
         """The reply was interrupted: forget its pending events without drawing them."""
         self._stop_timer()
-        self._grace_timer.stop()
+        self._drop_unfilled()
         self._reserved = set()
         self._expected = set()
         self._early_scenes = {}
@@ -136,8 +144,10 @@ class VisualDirector(QObject):
     def on_state(self, state: str) -> None:
         if state == "listening":
             self._stop_timer()
-            self._grace_timer.stop()
+            self._drop_unfilled()
             self._reserved = set()
+            self._expected = set()
+            self._early_scenes = {}
             self._timeline = None
             self._pending_followups = []
             self._clear()

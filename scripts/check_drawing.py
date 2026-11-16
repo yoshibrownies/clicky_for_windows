@@ -15,9 +15,9 @@ import asyncio
 import os
 import re
 import time
-from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 

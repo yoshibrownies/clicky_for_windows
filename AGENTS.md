@@ -65,3 +65,10 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
   from full scenes), a sketch on every STEP (any 1-3 words; `icons.find_icon` picks from the Lucide library) and a visual after every
   sentence, all without shortening speech; answers start within 15 s (`ANSWER_DEADLINE_SECONDS`). Every prompt example and sketch word is
   tested. Design: `docs/superpowers/specs/2026-11-09-draw-more-talk-less-design.md`.
+- 3D scenes: a scene with `"space"` (x right, y away, z up) is 3D (`scene.Space`, kinds in `REQUIRED_NUMBERS_3D`; 2D-only
+  kinds are skipped there). `space.py` (pure, no Qt) turns it into far-to-near flat marks (camera, meshes, lamp, back-face
+  culling, painter's algorithm) that `ScenePainter` paints; no GPU, no new dependency. A scene with axes is a 3D graph
+  (box stretched to a cube); without axes, true proportions. The fit covers every view in the scene's duration (cached).
+  Curves name their parameter `s` and surfaces use `x, y` via `compile_formula(variables=...)`; every other formula stays
+  `t, x`. Caps: curves count as plots, `MAX_SURFACES` (2) of `SURFACE_GRID` cells, and the prompt states them (tested).
+  Design: `docs/superpowers/specs/2026-11-25-3d-scenes-design.md`.

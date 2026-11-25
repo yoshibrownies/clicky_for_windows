@@ -308,3 +308,32 @@ def test_prompt_makes_one_rule_for_step_drawings_and_full_animations():
     lowered = COMPANION_SYSTEM_PROMPT.lower()
     assert "give each step its own drawing" in lowered
     assert "prefer a short drawing" in lowered and "only when the motion needs more" in lowered
+
+
+def test_every_scene_block_in_the_prompt_parses_and_one_is_3d():
+    from clicky.scene import parse_scene
+
+    blocks = re.findall(r'<scene name="[^"]+">(.*?)</scene>', COMPANION_SYSTEM_PROMPT)
+    scenes = [parse_scene(block) for block in blocks if block != "{json}"]  # {json}: the rule's placeholder
+    assert scenes and all(scene is not None for scene in scenes)
+    three_d = [scene for scene in scenes if scene.space is not None]
+    assert three_d, "the prompt should show a 3d scene"
+    for scene in three_d:
+        assert len(scene.frame(scene.duration / 2)) == len(scene.objects), "every object in the example is valid"
+
+
+def test_prompt_teaches_every_3d_kind_with_z_up():
+    from clicky.scene import REQUIRED_NUMBERS_3D
+
+    rule = next(line for line in COMPANION_SYSTEM_PROMPT.lower().splitlines() if line.startswith("- 3d"))
+    for kind in REQUIRED_NUMBERS_3D:
+        assert f"{kind} {{" in rule, kind
+    assert "z up" in rule
+
+
+def test_prompt_3d_limits_match_the_parser():
+    from clicky.scene import MAX_POLYGON_POINTS, MAX_SURFACES
+
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    assert f"{MAX_SURFACES} surfaces" in lowered
+    assert f"up to {MAX_POLYGON_POINTS} points" in lowered

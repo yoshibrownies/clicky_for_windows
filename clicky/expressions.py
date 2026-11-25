@@ -3,7 +3,8 @@
 The model's formulas are parsed by this recursive-descent parser over a strict whitelist (numbers, t, x, pi, e,
 + - * / ^, parentheses and a fixed set of functions) and compiled to Python closures. Nothing is ever passed to
 eval or exec, and there are no names, attributes or calls outside the whitelist. Any maths error, overflow or
-non-finite result evaluates to None, which the renderer treats as "hide this object this frame".
+non-finite result evaluates to None, which the renderer treats as "hide this object this frame". 3D curves and
+surfaces name other variables (s; x and y) through compile_formula's `variables`.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ TOKEN_PATTERN = re.compile(
     r"\s*(?:(?P<number>(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)|(?P<name>[a-z_][a-z_0-9]*)|(?P<operator>[-+*/^(),]))"
 )
 
-Evaluator = Callable[[float, float], float]
+Evaluator = Callable[[float, float, float], float]
 
 
 def _round_half_up(value: float) -> float:
@@ -74,9 +75,16 @@ def _tokenize(text: str) -> list[tuple[str, str]]:
     return tokens
 
 
+# A formula's variables fill these evaluation slots in order: ("t", "x") is the usual pair, a curve names its
+# parameter ("t", "s") and a surface takes ("t", "x", "y").
+DEFAULT_VARIABLES = ("t", "x")
+VARIABLE_SLOTS: tuple[Evaluator, ...] = (lambda t, x, y: t, lambda t, x, y: x, lambda t, x, y: y)
+
+
 class _Parser:
-    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+    def __init__(self, tokens: list[tuple[str, str]], variables: tuple[str, ...] = DEFAULT_VARIABLES) -> None:
         self._tokens = tokens
+        self._variables = variables[: len(VARIABLE_SLOTS)]
         self._index = 0
         self._depth = 0
 
@@ -115,9 +123,9 @@ class _Parser:
             right = self._term()
             left = result
             result = (
-                (lambda a, b: lambda t, x: a(t, x) + b(t, x))(left, right)
+                (lambda a, b: lambda t, x, y: a(t, x, y) + b(t, x, y))(left, right)
                 if operator == "+"
-                else (lambda a, b: lambda t, x: a(t, x) - b(t, x))(left, right)
+                else (lambda a, b: lambda t, x, y: a(t, x, y) - b(t, x, y))(left, right)
             )
         self._depth -= 1
         return result
@@ -129,9 +137,9 @@ class _Parser:
             right = self._unary()
             left = result
             result = (
-                (lambda a, b: lambda t, x: a(t, x) * b(t, x))(left, right)
+                (lambda a, b: lambda t, x, y: a(t, x, y) * b(t, x, y))(left, right)
                 if operator == "*"
-                else (lambda a, b: lambda t, x: a(t, x) / b(t, x))(left, right)
+                else (lambda a, b: lambda t, x, y: a(t, x, y) / b(t, x, y))(left, right)
             )
         return result
 
@@ -142,7 +150,7 @@ class _Parser:
             self._enter()
             operand = self._unary()
             self._depth -= 1
-            return operand if token[1] == "+" else (lambda a: lambda t, x: -a(t, x))(operand)
+            return operand if token[1] == "+" else (lambda a: lambda t, x, y: -a(t, x, y))(operand)
         return self._power()
 
     def _power(self) -> Evaluator:
@@ -152,22 +160,20 @@ class _Parser:
             self._enter()
             exponent = self._unary()  # right-associative; allows 2^-1
             self._depth -= 1
-            return (lambda a, b: lambda t, x: float(a(t, x)) ** float(b(t, x)))(base, exponent)
+            return (lambda a, b: lambda t, x, y: float(a(t, x, y)) ** float(b(t, x, y)))(base, exponent)
         return base
 
     def _atom(self) -> Evaluator:
         kind, value = self._take()
         if kind == "number":
             constant = float(value)
-            return lambda t, x: constant
+            return lambda t, x, y: constant
         if kind == "name":
-            if value == "t":
-                return lambda t, x: t
-            if value == "x":
-                return lambda t, x: x
+            if value in self._variables:
+                return VARIABLE_SLOTS[self._variables.index(value)]
             if value in CONSTANTS:
                 constant = CONSTANTS[value]
-                return lambda t, x: constant
+                return lambda t, x, y: constant
             if value in FUNCTIONS and self._peek() == ("operator", "("):
                 return self._call(value)
             raise _ParseError(f"unknown name {value!r}")
@@ -190,7 +196,7 @@ class _Parser:
         if not minimum <= len(arguments) <= maximum:
             raise _ParseError(f"{name} takes {minimum}..{maximum} arguments")
         frozen_arguments = tuple(arguments)
-        return lambda t, x: float(implementation(*(argument(t, x) for argument in frozen_arguments)))
+        return lambda t, x, y: float(implementation(*(argument(t, x, y) for argument in frozen_arguments)))
 
 
 class Formula:
@@ -198,9 +204,9 @@ class Formula:
         self.source = source
         self._evaluator = evaluator
 
-    def evaluate(self, t: float, x: float = 0.0) -> float | None:
+    def evaluate(self, t: float, x: float = 0.0, y: float = 0.0) -> float | None:
         try:
-            value = float(self._evaluator(t, x))
+            value = float(self._evaluator(t, x, y))
         except (ArithmeticError, ValueError, TypeError):
             return None
         if not math.isfinite(value) or abs(value) > MAX_ABSOLUTE_RESULT:
@@ -208,11 +214,14 @@ class Formula:
         return value
 
 
-def compile_formula(text: str) -> Formula | None:
-    """Compile a formula, or return None if it is empty, too long, too deep, malformed or not whitelisted."""
+def compile_formula(text: str, variables: tuple[str, ...] = DEFAULT_VARIABLES) -> Formula | None:
+    """Compile a formula, or return None if it is empty, too long, too deep, malformed or not whitelisted.
+
+    `variables` names the formula's variables, filling evaluate's (t, x, y) slots in order; no other names are allowed.
+    """
     if not isinstance(text, str) or not text.strip() or len(text) > MAX_FORMULA_LENGTH:
         return None
     try:
-        return Formula(text, _Parser(_tokenize(text)).parse())
+        return Formula(text, _Parser(_tokenize(text), variables).parse())
     except (_ParseError, RecursionError):
         return None

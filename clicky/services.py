@@ -43,6 +43,12 @@ def default_cli_workdir() -> Path:
     return Path(base) / "Clicky" / "cli"
 
 
+def _close_when_started(start_task: asyncio.Future) -> None:
+    """Done-callback for a spare whose question was cancelled mid-start: end the process once it exists."""
+    if not start_task.cancelled() and start_task.exception() is None:
+        asyncio.ensure_future(start_task.result().close())
+
+
 class WorkerServices:
     def __init__(
         self,
@@ -60,6 +66,9 @@ class WorkerServices:
         self._cli_workdir = cli_workdir or default_cli_workdir()
         # (starting task, model, effort) of the process waiting for the next question.
         self._spare: tuple[asyncio.Future[CliProcess], str, str] | None = None
+        self._cli_lock: asyncio.Lock | None = None
+        self._background_tasks: set[asyncio.Future] = set()
+        self._closing = False
         self._kokoro_speech = kokoro_speech
         # Overridable so the end-to-end test can point at a local fake AssemblyAI.
         self._assemblyai_websocket_base_url = assemblyai_websocket_base_url
@@ -82,15 +91,27 @@ class WorkerServices:
 
     # ----- subscription backend: the local `claude` CLI, one spare process started ahead of time -----
 
+    def _lock(self) -> asyncio.Lock:
+        # Created lazily so it binds to the loop that uses it. Every change to the spare goes through it, so two
+        # callers (tray change + "ready for the next question") can't both start a process.
+        if self._cli_lock is None:
+            self._cli_lock = asyncio.Lock()
+        return self._cli_lock
+
     async def set_backend(self, backend: str) -> None:
         self.backend = backend
         if backend != "subscription":
-            await self._discard_spare()
+            async with self._lock():
+                await self._discard_spare()
 
     async def prepare_cli(self, model: str, effort: str) -> None:
         """Have a `claude -p` process started and waiting for the next question (subscription backend only), so the
         CLI's few seconds of startup happen before the question. A spare with other settings is replaced."""
-        if self.backend != "subscription":
+        async with self._lock():
+            await self._prepare_cli_locked(model, effort)
+
+    async def _prepare_cli_locked(self, model: str, effort: str) -> None:
+        if self.backend != "subscription" or self._closing:
             await self._discard_spare()
             return
         if self._spare is not None:
@@ -120,11 +141,19 @@ class WorkerServices:
             await (await spare_task).close()
 
     async def _take_cli(self, executable: str, model: str, effort: str) -> CliProcess:
+        async with self._lock():
+            return await self._take_cli_locked(executable, model, effort)
+
+    async def _take_cli_locked(self, executable: str, model: str, effort: str) -> CliProcess:
         if self._spare is not None and self._spare[1:] == (model, effort):
             spare_task = self._spare[0]
             self._spare = None
             try:
-                cli_process = await spare_task
+                # Shielded: Esc cancelling this question must not cancel a start that already spawned a process.
+                cli_process = await asyncio.shield(spare_task)
+            except asyncio.CancelledError:
+                spare_task.add_done_callback(_close_when_started)
+                raise
             except Exception:
                 logger.warning("Spare Claude Code process failed to start; starting another", exc_info=True)
             else:
@@ -148,8 +177,11 @@ class WorkerServices:
             async for stream_event in stream_cli_chat(cli_process, request_body):
                 yield stream_event
         finally:
-            # Ready for the next question while this answer is spoken.
-            asyncio.ensure_future(self.prepare_cli(model, effort))
+            # Ready for the next question while this answer is spoken (kept referenced, cancelled by aclose).
+            if not self._closing:
+                prepare_task = asyncio.ensure_future(self.prepare_cli(model, effort))
+                self._background_tasks.add(prepare_task)
+                prepare_task.add_done_callback(self._background_tasks.discard)
 
     def stream_reply(self, request_body: dict) -> AsyncIterator[ChatStreamEvent]:
         if self.backend == "subscription":
@@ -185,7 +217,12 @@ class WorkerServices:
             logger.warning("Kokoro voice unavailable, Windows voice will speak instead: %s", load_error)
 
     async def aclose(self) -> None:
-        await self._discard_spare()
+        self._closing = True
+        for background_task in list(self._background_tasks):
+            background_task.cancel()
+        await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        async with self._lock():
+            await self._discard_spare()
         if self._client is not None:
             await self._client.aclose()
             self._client = None

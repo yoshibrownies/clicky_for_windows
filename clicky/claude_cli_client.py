@@ -14,10 +14,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,12 +53,29 @@ class CliProcess:
 
 
 def find_claude_executable() -> str | None:
-    """The `claude` CLI on PATH, else the native installer's ~/.local/bin/claude.exe (not always on PATH)."""
-    on_path = shutil.which("claude")
+    """The native `claude.exe` (on PATH, else ~/.local/bin). An npm `claude.cmd` shim is not used: it runs through
+    cmd.exe, which mangles the empty arguments, and killing it would leave the real CLI running."""
+    on_path = shutil.which("claude.exe")
     if on_path:
         return on_path
     local_install = Path.home() / ".local" / "bin" / "claude.exe"
     return str(local_install) if local_install.is_file() else None
+
+
+# Any of these would make `claude -p` bill an API key or cloud account instead of the subscription.
+API_BILLING_VARIABLES = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+)
+
+
+def cli_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """The CLI's environment: ours without the variables that would switch it to paid API billing."""
+    return {name: value for name, value in environment.items() if name.upper() not in API_BILLING_VARIABLES}
 
 
 def build_cli_command(executable: str, *, model: str, effort: str, system_prompt_file: Path) -> list[str]:
@@ -150,6 +168,7 @@ async def start_cli_process(executable: str, model: str, effort: str, workdir: P
         cwd=str(workdir),
         limit=STREAM_LINE_LIMIT,
         creationflags=creation_flags,
+        env=cli_environment(os.environ),
     )
     return CliProcess(process, model, effort)
 

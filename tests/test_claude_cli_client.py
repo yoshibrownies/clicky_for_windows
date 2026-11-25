@@ -191,6 +191,21 @@ def test_find_executable_returns_none_when_missing(monkeypatch, tmp_path):
     assert find_claude_executable() is None
 
 
+def test_find_executable_ignores_npm_cmd_shim(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        claude_cli_client.shutil, "which", lambda name: None if name == "claude.exe" else "C:/npm/claude.cmd"
+    )
+    monkeypatch.setattr(claude_cli_client.Path, "home", lambda: tmp_path)
+    assert find_claude_executable() is None
+
+
+def test_cli_environment_drops_api_billing_variables():
+    environment = claude_cli_client.cli_environment(
+        {"PATH": "x", "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_USE_BEDROCK": "1", "ANTHROPIC_BASE_URL": "u"}
+    )
+    assert environment == {"PATH": "x"}
+
+
 def test_find_executable_uses_local_bin(monkeypatch, tmp_path):
     monkeypatch.setattr(claude_cli_client.shutil, "which", lambda name: None)
     monkeypatch.setattr(claude_cli_client.Path, "home", lambda: tmp_path)

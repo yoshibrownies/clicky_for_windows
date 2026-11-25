@@ -116,6 +116,62 @@ def test_set_backend_api_kills_spare(tmp_path):
     assert starter.processes[0].killed
 
 
+class SlowStarter(Starter):
+    async def __call__(self, executable, model, effort, workdir, system_prompt):
+        await asyncio.sleep(0.02)
+        return await super().__call__(executable, model, effort, workdir, system_prompt)
+
+
+def _running(starter):
+    return [process for process in starter.processes if process.returncode is None]
+
+
+def test_concurrent_prepares_leave_exactly_one_spare(tmp_path):
+    starter = SlowStarter()
+    services = _services(tmp_path, starter)
+
+    async def scenario():
+        await services.prepare_cli("claude-sonnet-5-5", "low")
+        await asyncio.gather(
+            services.prepare_cli("claude-opus-5-5", "low"), services.prepare_cli("claude-haiku-5-5", "low")
+        )
+        await asyncio.sleep(0.1)
+
+    asyncio.run(scenario())
+    assert len(_running(starter)) == 1
+
+
+def test_cancel_while_spare_is_starting_ends_it(tmp_path):
+    starter = SlowStarter()
+    services = _services(tmp_path, starter)
+
+    async def scenario():
+        await services.prepare_cli("claude-sonnet-5-5", "low")
+        task = asyncio.create_task(_collect(services, _body()))
+        await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await services.set_backend("api")
+        await asyncio.sleep(0.1)
+
+    asyncio.run(scenario())
+    assert _running(starter) == []
+
+
+def test_aclose_right_after_an_answer_leaves_nothing_running(tmp_path):
+    starter = SlowStarter()
+    services = _services(tmp_path, starter)
+
+    async def scenario():
+        await _collect(services, _body())
+        await services.aclose()
+        await asyncio.sleep(0.1)
+
+    asyncio.run(scenario())
+    assert _running(starter) == []
+
+
 def test_aclose_kills_spare(tmp_path):
     starter = Starter()
     services = _services(tmp_path, starter)

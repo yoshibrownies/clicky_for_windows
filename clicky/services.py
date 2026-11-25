@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-from collections.abc import AsyncIterator, Callable
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
 
 import httpx
 
-from clicky.claude_client import ChatStreamEvent, stream_chat
+from clicky.claude_cli_client import (
+    NOT_INSTALLED_MESSAGE,
+    CliProcess,
+    find_claude_executable,
+    start_cli_process,
+    stream_cli_chat,
+)
+from clicky.claude_client import ChatStreamError, ChatStreamEvent, stream_chat
 from clicky.config import Settings, is_openai_model
 from clicky.kokoro_voice import KokoroSpeech
 from clicky.openai_client import stream_openai_chat
+from clicky.prompts import COMPANION_SYSTEM_PROMPT
 from clicky.transcription import (
     ASSEMBLYAI_WEBSOCKET_BASE_URL,
     AssemblyAIStreamingSession,
@@ -26,14 +37,29 @@ logger = logging.getLogger(__name__)
 TRANSCRIPTION_KEYTERMS = ("Clicky", "Claude", "VS Code", "GitHub", "Python", "Windows")
 
 
+def default_cli_workdir() -> Path:
+    """An empty folder for the `claude` CLI to run in, so no project CLAUDE.md is picked up."""
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(base) / "Clicky" / "cli"
+
+
 class WorkerServices:
     def __init__(
         self,
         settings: Settings,
         assemblyai_websocket_base_url: str = ASSEMBLYAI_WEBSOCKET_BASE_URL,
         kokoro_speech: KokoroSpeech | None = None,
+        start_cli_process: Callable[[str, str, str, Path, str], Awaitable[CliProcess]] = start_cli_process,
+        find_claude: Callable[[], str | None] = find_claude_executable,
+        cli_workdir: Path | None = None,
     ) -> None:
         self._settings = settings
+        self.backend = settings.backend
+        self._start_cli_process = start_cli_process
+        self._find_claude = find_claude
+        self._cli_workdir = cli_workdir or default_cli_workdir()
+        # (starting task, model, effort) of the process waiting for the next question.
+        self._spare: tuple[asyncio.Future[CliProcess], str, str] | None = None
         self._kokoro_speech = kokoro_speech
         # Overridable so the end-to-end test can point at a local fake AssemblyAI.
         self._assemblyai_websocket_base_url = assemblyai_websocket_base_url
@@ -54,7 +80,78 @@ class WorkerServices:
         await session.open()
         return session
 
+    # ----- subscription backend: the local `claude` CLI, one spare process started ahead of time -----
+
+    async def set_backend(self, backend: str) -> None:
+        self.backend = backend
+        if backend != "subscription":
+            await self._discard_spare()
+
+    async def prepare_cli(self, model: str, effort: str) -> None:
+        """Have a `claude -p` process started and waiting for the next question (subscription backend only), so the
+        CLI's few seconds of startup happen before the question. A spare with other settings is replaced."""
+        if self.backend != "subscription":
+            await self._discard_spare()
+            return
+        if self._spare is not None:
+            spare_task, spare_model, spare_effort = self._spare
+            still_usable = not spare_task.done() or (
+                not spare_task.cancelled() and spare_task.exception() is None and spare_task.result().matches(model, effort)
+            )
+            if spare_model == model and spare_effort == effort and still_usable:
+                return
+            await self._discard_spare()
+        executable = self._find_claude()
+        if executable is None:
+            return
+        self._spare = (asyncio.ensure_future(self._start_cli(executable, model, effort)), model, effort)
+
+    def _start_cli(self, executable: str, model: str, effort: str) -> Awaitable[CliProcess]:
+        return self._start_cli_process(executable, model, effort, self._cli_workdir, COMPANION_SYSTEM_PROMPT)
+
+    async def _discard_spare(self) -> None:
+        if self._spare is None:
+            return
+        spare_task = self._spare[0]
+        self._spare = None
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await (await spare_task).close()
+
+    async def _take_cli(self, executable: str, model: str, effort: str) -> CliProcess:
+        if self._spare is not None and self._spare[1:] == (model, effort):
+            spare_task = self._spare[0]
+            self._spare = None
+            try:
+                cli_process = await spare_task
+            except Exception:
+                logger.warning("Spare Claude Code process failed to start; starting another", exc_info=True)
+            else:
+                if cli_process.matches(model, effort):
+                    return cli_process
+                await cli_process.close()
+        await self._discard_spare()
+        return await self._start_cli(executable, model, effort)
+
+    async def _stream_subscription_reply(self, request_body: dict) -> AsyncIterator[ChatStreamEvent]:
+        executable = self._find_claude()
+        if executable is None:
+            raise ChatStreamError(NOT_INSTALLED_MESSAGE)
+        model = str(request_body.get("model", ""))
+        effort = str((request_body.get("output_config") or {}).get("effort", "medium"))
+        try:
+            cli_process = await self._take_cli(executable, model, effort)
+        except OSError as start_error:
+            raise ChatStreamError(f"Couldn't start Claude Code: {start_error}") from start_error
+        try:
+            async for stream_event in stream_cli_chat(cli_process, request_body):
+                yield stream_event
+        finally:
+            # Ready for the next question while this answer is spoken.
+            asyncio.ensure_future(self.prepare_cli(model, effort))
+
     def stream_reply(self, request_body: dict) -> AsyncIterator[ChatStreamEvent]:
+        if self.backend == "subscription":
+            return self._stream_subscription_reply(request_body)
         if is_openai_model(str(request_body.get("model", ""))):
             return stream_openai_chat(self._http_client(), self._settings.chat_openai_url, request_body)
         return stream_chat(self._http_client(), self._settings.chat_url, request_body)
@@ -86,6 +183,7 @@ class WorkerServices:
             logger.warning("Kokoro voice unavailable, Windows voice will speak instead: %s", load_error)
 
     async def aclose(self) -> None:
+        await self._discard_spare()
         if self._client is not None:
             await self._client.aclose()
             self._client = None

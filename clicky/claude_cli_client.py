@@ -27,7 +27,9 @@ from clicky.claude_client import ChatStreamError, ChatStreamEvent, StreamFinishe
 SYSTEM_PROMPT_FILE_NAME = "clicky_system_prompt.txt"
 # stream-json lines carry whole messages (screenshots echoed back included), far past asyncio's 64 KB line default.
 STREAM_LINE_LIMIT = 32 * 1024 * 1024
-NOT_INSTALLED_MESSAGE = "Claude Code isn't installed, so the subscription can't answer. Install it or switch to API key."
+NOT_INSTALLED_MESSAGE = (
+    "Claude Code isn't installed, so the subscription can't answer. Install it or switch to API key."
+)
 
 
 @dataclass

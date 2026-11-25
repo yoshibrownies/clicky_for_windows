@@ -96,7 +96,9 @@ class WorkerServices:
         if self._spare is not None:
             spare_task, spare_model, spare_effort = self._spare
             still_usable = not spare_task.done() or (
-                not spare_task.cancelled() and spare_task.exception() is None and spare_task.result().matches(model, effort)
+                not spare_task.cancelled()
+                and spare_task.exception() is None
+                and spare_task.result().matches(model, effort)
             )
             if spare_model == model and spare_effort == effort and still_usable:
                 return

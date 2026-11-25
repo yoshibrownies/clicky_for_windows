@@ -73,6 +73,35 @@ def test_tray_builds_menu_and_emits_model_choice(qt_app):
     assert "listening" in tray._status_action.text()
 
 
+def test_tray_backend_menu_emits_and_models_can_be_replaced(qt_app):
+    from clicky.config import BACKEND_LABELS, SUBSCRIPTION_MODELS
+    from clicky.tray import ClickyTray
+
+    tray = ClickyTray(
+        hotkey_text="ctrl+alt",
+        models=AVAILABLE_MODELS,
+        selected_model="gpt-6.1-terra",
+        always_visible=True,
+        backends=BACKEND_LABELS,
+        selected_backend="api",
+    )
+    chosen = []
+    tray.backend_selected.connect(chosen.append)
+    pay_menu = next(action.menu() for action in tray._menu.actions() if action.text() == "Pay with")
+    next(action for action in pay_menu.actions() if "Subscription" in action.text()).trigger()
+    assert chosen == ["subscription"]
+
+    models_chosen = []
+    tray.model_selected.connect(models_chosen.append)
+    tray.set_models(SUBSCRIPTION_MODELS, "claude-opus-5-5")
+    model_menu = next(action.menu() for action in tray._menu.actions() if action.text() == "Model")
+    texts = [action.text() for action in model_menu.actions()]
+    assert texts == list(SUBSCRIPTION_MODELS.values())
+    assert next(a for a in model_menu.actions() if a.isChecked()).text() == "Claude Opus 5.5"
+    next(a for a in model_menu.actions() if "Haiku" in a.text()).trigger()
+    assert models_chosen == ["claude-haiku-5-5"]
+
+
 def test_speech_player_stop_without_play_is_safe(qt_app):
     from clicky.playback import SpeechPlayer
 

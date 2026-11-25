@@ -30,6 +30,8 @@ AVAILABLE_MODELS = {
 # signed in with Yoshi's Claude plan (claude_cli_client.py), so no API credits. Claude models only there.
 BACKENDS = ("api", "subscription")
 DEFAULT_BACKEND = "api"
+# Tray "Pay with" menu.
+BACKEND_LABELS = {"subscription": "Subscription (no API credits)", "api": "API key"}
 SUBSCRIPTION_MODELS = {
     "claude-opus-5-5": "Claude Opus 5.5",
     "claude-sonnet-5-5": "Claude Sonnet 5.5",

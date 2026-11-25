@@ -33,7 +33,12 @@ def _line(payload: dict) -> bytes:
 
 
 def _text_event(text: str) -> bytes:
-    return _line({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}})
+    return _line(
+        {
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}},
+        }
+    )
 
 
 def _result(**fields) -> bytes:

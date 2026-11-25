@@ -131,7 +131,14 @@ def friendly_cli_error(text: str) -> str:
     return "Claude Code failed: " + text.strip()[:200]
 
 
-def parse_cli_event(line: bytes) -> ChatStreamEvent | ChatStreamError | None:
+@dataclass(frozen=True)
+class StopReason:
+    """Why the model stopped (from message_delta); carried into the StreamFinished at message_stop."""
+
+    value: str
+
+
+def parse_cli_event(line: bytes) -> ChatStreamEvent | StopReason | ChatStreamError | None:
     """One stream-json output line → a text chunk, the finish, an error, or None for everything else."""
     try:
         payload = json.loads(line)
@@ -145,6 +152,11 @@ def parse_cli_event(line: bytes) -> ChatStreamEvent | ChatStreamError | None:
         delta = event.get("delta") or {}
         if event.get("type") == "content_block_delta" and delta.get("type") == "text_delta" and delta.get("text"):
             return TextDelta(delta["text"])
+        if event.get("type") == "message_delta" and delta.get("stop_reason"):
+            return StopReason(delta["stop_reason"])
+        if event.get("type") == "message_stop":
+            # The answer is complete here; the CLI's final result line comes ~2 s later, after its own summary.
+            return StreamFinished(None)
         return None
     if kind == "result":
         if payload.get("is_error") or payload.get("subtype") != "success":
@@ -177,6 +189,7 @@ async def stream_cli_chat(cli_process: CliProcess, request_body: dict) -> AsyncI
     """Send the question and yield TextDelta chunks, ending with exactly one StreamFinished. The process is always
     ended afterwards (also when cancelled, e.g. by Esc)."""
     process = cli_process.process
+    stop_reason: str | None = None
     try:
         try:
             process.stdin.write(build_cli_input(request_body))
@@ -191,10 +204,13 @@ async def stream_cli_chat(cli_process: CliProcess, request_body: dict) -> AsyncI
             event = parse_cli_event(line)
             if isinstance(event, ChatStreamError):
                 raise event
-            if event is not None:
+            if isinstance(event, StopReason):
+                stop_reason = event.value
+            elif isinstance(event, StreamFinished):
+                yield StreamFinished(event.stop_reason or stop_reason or "end_turn")
+                return
+            elif event is not None:
                 yield event
-                if isinstance(event, StreamFinished):
-                    return
         raise ChatStreamError("Claude Code ended before the reply was finished.")
     finally:
         await cli_process.close()

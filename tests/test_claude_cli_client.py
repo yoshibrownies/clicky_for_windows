@@ -147,6 +147,18 @@ class FakeProcess:
         return self.returncode
 
 
+def test_stream_finishes_at_message_stop_without_waiting_for_result():
+    # The CLI writes a summary for ~2 s after the message ends; the answer is done at message_stop.
+    message_delta = _line(
+        {"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}}
+    )
+    message_stop = _line({"type": "stream_event", "event": {"type": "message_stop"}})
+    fake = FakeProcess([_text_event("a"), message_delta, message_stop], hang=True)
+    events = asyncio.run(asyncio.wait_for(_collect(CliProcess(fake, "m", "low"), _body()), 2))
+    assert events == [TextDelta("a"), StreamFinished("max_tokens")]
+    assert fake.killed
+
+
 async def _collect(process, body):
     return [event async for event in stream_cli_chat(process, body)]
 

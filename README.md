@@ -57,6 +57,13 @@ Kokoro runs on your CPU: free, no monthly limit, works offline. Pick another voi
 (e.g. `am_michael`, `bf_emma`). To use ElevenLabs instead (uses its monthly credits), set `CLICKY_VOICE=elevenlabs`.
 If the chosen voice can't speak, Windows' own voice says the answer.
 
+**Answer with your Claude subscription instead of API credits (optional):** install
+[Claude Code](https://claude.com/claude-code), sign in once with `claude auth login` (Pro or Max plan), then pick
+**Pay with → Subscription** in the tray menu (or set `CLICKY_BACKEND=subscription`). Clicky then runs the `claude` CLI
+for each question, so answers count against your plan's usage limits (shared with your Claude Code sessions) instead
+of costing API credits. Claude models only. If the sign-in expires or the limit is reached, Clicky says so; it never
+switches to paid credits by itself. The Worker is still needed for transcription.
+
 ### 3. Run it
 Double-click **`Clicky.bat`** (no console window), or for logs in a terminal:
 ```bash
@@ -100,7 +107,7 @@ own screenshots.
 | Press another key while holding | Cancels, so Win+Alt shortcuts (like Game Bar recording) still work |
 | Release | Takes screenshots, thinks (purple spinner), then talks and points |
 | Hold Win + Alt while it's talking | Interrupts it and listens again |
-| Right-click tray icon | Switch model (Claude Opus/Sonnet 5.5, GPT-6.1 Terra/Sol, GPT-6 Luna), Thinking (Fast / Balanced / Deep), Show lesson card, hide the buddy when idle, forget the conversation, quit |
+| Right-click tray icon | Pay with (Subscription / API key), switch model (Claude Opus/Sonnet 5.5, GPT-6.1 Terra/Sol, GPT-6 Luna), Thinking (Fast / Balanced / Deep), Show lesson card, hide the buddy when idle, forget the conversation, quit |
 
 Settings in `.env`:
 | Variable | Default | Notes |
@@ -109,6 +116,7 @@ Settings in `.env`:
 | `CLICKY_HOTKEY` | `win+alt` | e.g. `right_ctrl`, `ctrl+win`, `f13`. Names: ctrl, alt, shift, win, left_/right_ variants, f13 to f24 |
 | `CLICKY_MODEL` | `gpt-6.1-terra` | `gpt-6.1-sol` (smartest) or `gpt-6-luna` (cheapest). Any `gpt-*` model goes to OpenAI. Claude (`claude-opus-5-5`, `claude-sonnet-5-5`) works if the Worker's Anthropic key is valid; hidden from the tray until then |
 | `CLICKY_EFFORT` | `medium` | `low` replies fastest; `high` thinks longest (slower, pricier). Also the tray's Thinking menu |
+| `CLICKY_BACKEND` | `api` | `subscription` answers through the `claude` CLI on your Claude plan (no API credits, Claude models only). Also the tray's Pay with menu |
 
 **Cost:** each question sends one compressed screenshot per monitor (≤1600 px, about 2,000 tokens each), the
 system prompt and your last 10 exchanges as text. A rough estimate from list prices (not measured) is

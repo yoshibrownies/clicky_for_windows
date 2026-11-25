@@ -15,6 +15,10 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
   upstream routes (`/chat`, `/tts`, `/transcribe-token`) unchanged. The Worker forwards no client headers.
 - Models: `gpt-*` go to `/chat-openai` (`openai_client.py`), everything else to `/chat` (`claude_client.py`). Both
   yield the same TextDelta/StreamFinished events; OpenAI finish reasons are mapped to Claude's stop-reason names.
+- Pay with (`CLICKY_BACKEND`, tray menu): `api` = the Worker routes above; `subscription` = the local `claude` CLI
+  (`claude_cli_client.py`, `claude -p` stream-json, no tools/settings, run from `%LOCALAPPDATA%\Clicky\cli`), Claude models
+  only, one spare process pre-started by `WorkerServices.prepare_cli`. Never read or pass the Claude Code login token, and
+  never fall back to the Worker when the subscription fails. Design: `docs/superpowers/specs/2026-11-25-subscription-backend-design.md`.
 - No API keys in the app, repo, tests or logs.
 - Threading: Qt objects on the GUI thread only; network on `AsyncRunner`'s loop; cross-thread results go through
   Qt signals. Screen capture (`QScreen.grabWindow`) is GUI-thread only.

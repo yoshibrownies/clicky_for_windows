@@ -87,6 +87,24 @@ async def test_warm_up_logs_instead_of_raising_when_model_missing(tmp_path, capl
     assert "download_kokoro.py" in caplog.text
 
 
+async def test_warm_up_also_speaks_one_throwaway_word_so_the_first_answer_is_not_cold():
+    kokoro = FakeKokoroSpeech()
+    services = WorkerServices(settings_for("kokoro"), kokoro_speech=kokoro)
+    await services.warm_up_voice()
+    assert len(kokoro.thread_ids) == 1
+
+
+async def test_warm_up_logs_instead_of_raising_when_the_throwaway_word_fails(caplog):
+    class FailingSynthesis(FakeKokoroSpeech):
+        def synthesize(self, text: str) -> bytes:
+            raise TTSError("Kokoro voice failed: boom")
+
+    services = WorkerServices(settings_for("kokoro"), kokoro_speech=FailingSynthesis())
+    with caplog.at_level(logging.WARNING):
+        await services.warm_up_voice()
+    assert "boom" in caplog.text
+
+
 def test_audio_file_suffix_detects_wav_and_defaults_to_mp3():
     assert audio_file_suffix(b"RIFF\x00\x00\x00\x00WAVE") == ".wav"
     assert audio_file_suffix(b"\xff\xfb\x90") == ".mp3"

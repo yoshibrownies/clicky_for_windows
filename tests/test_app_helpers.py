@@ -12,6 +12,20 @@ def test_choose_model_for_backend():
     assert choose_model_for_backend("api", "gpt-6-luna") == "gpt-6-luna"
 
 
+def test_the_card_avoids_where_a_mark_is_drawn_not_just_the_marked_box():
+    from types import SimpleNamespace
+
+    from clicky.app import mark_avoid_rect
+
+    underline = mark_avoid_rect(SimpleNamespace(kind="underline", box=(200, 300, 460, 326)))
+    assert underline.top() <= 300 and underline.bottom() > 326  # the stroke sits under the text
+    circle = mark_avoid_rect(SimpleNamespace(kind="circle", box=(200, 300, 460, 326)))
+    assert circle.left() < 200 and circle.right() > 460 and circle.top() < 300 and circle.bottom() > 326
+    link = mark_avoid_rect(SimpleNamespace(kind="link", box=(200, 300, 460, 326)))
+    assert link.left() < 200 and link.bottom() > 326  # the link's box is padded round the target
+    assert mark_avoid_rect(SimpleNamespace(kind="circle", box=None)) is None
+
+
 def test_mask_worker_url_hides_the_spendable_host():
     masked = mask_worker_url("https://clicky-proxy.yoshi-secret.workers.dev")
     assert "yoshi-secret" not in masked
@@ -112,7 +126,7 @@ def test_chips_sit_under_the_last_card(qt_app):
 def test_route_card_event_sends_each_card_tag_to_the_stack():
     from types import SimpleNamespace
 
-    from PySide6.QtCore import QRect
+    from PySide6.QtCore import QPoint, QRect
 
     from clicky.app import route_card_event
 
@@ -137,7 +151,7 @@ def test_route_card_event_sends_each_card_tag_to_the_stack():
         ("add_step", "Mix||"),
         ("ring", "Mix"),
         ("link", "Mix", (10, 20, 110, 70)),
-        ("avoid", QRect(10, 20, 101, 51)),
+        ("avoid", QRect(QPoint(1, 11), QPoint(119, 79))),  # the link's padded box, not just its target
     ]
 
 

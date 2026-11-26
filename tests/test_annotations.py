@@ -51,6 +51,31 @@ def test_ellipse_surrounds_the_box_and_overshoots_its_start():
     assert len(points) > 40
 
 
+@pytest.mark.parametrize("kind", ["underline", "circle"])
+def test_mark_extent_covers_the_whole_drawn_stroke(kind):
+    from clicky.annotations import CIRCLE_WIDTH, UNDERLINE_WIDTH, mark_extent
+
+    box = (200, 300, 460, 326)
+    left, top, right, bottom = mark_extent(kind, box)
+    for seed in range(1, 8):
+        if kind == "underline":
+            points, half_pen = underline_points(200, 460, 326, seed=seed), UNDERLINE_WIDTH / 2
+        else:
+            points, half_pen = ellipse_points(box, seed=seed), CIRCLE_WIDTH / 2
+        for x, y in points:
+            assert left <= x - half_pen and x + half_pen <= right
+            assert top <= y - half_pen and y + half_pen <= bottom
+    assert (left, top) <= (200, 300) and right >= 460  # and the marked thing itself
+
+
+def test_underline_is_a_see_through_highlighter_hugging_the_text():
+    from clicky.annotations import UNDERLINE_COLOR, UNDERLINE_WIDTH
+
+    assert UNDERLINE_COLOR.alpha() <= 140  # text under a stroke that lands low stays readable
+    lowest = max(y for _, y in underline_points(0, 300, 100, seed=3)) + UNDERLINE_WIDTH / 2
+    assert lowest <= 100 + 8  # the next line of text starts a few pixels below this one
+
+
 def test_partial_polyline_grows_with_progress():
     points = [(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)]
     assert partial_polyline(points, 0.0) == [(0.0, 0.0)]

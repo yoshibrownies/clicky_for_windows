@@ -24,6 +24,17 @@ def test_place_beside_right_then_left_then_below():
     assert place_beside(QRect(700, 50, 704, 400), QSize(704, 300), avail).y() == 50 + 400 + 16
 
 
+def test_raise_cards_puts_every_visible_card_above_the_screen_marks(qt_app):
+    stack = make_stack()
+    stack.set_title("first")
+    raised = []
+    for card in stack.cards():
+        card.isVisible = lambda: True
+        card.raise_ = lambda card=card: raised.append(card)
+    stack.raise_cards()
+    assert raised == stack.cards()
+
+
 def test_open_card_adds_up_to_three_and_routes_content(qt_app):
     stack = make_stack()
     stack.add_note("first")

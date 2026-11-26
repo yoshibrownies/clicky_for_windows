@@ -32,9 +32,14 @@ logger = logging.getLogger(__name__)
 
 Point = tuple[float, float]
 
-UNDERLINE_COLOR = QColor(250, 204, 21, 210)  # highlighter yellow
+# See-through highlighter yellow: the model's box is often a few pixels low, so the stroke can land on the next line
+# of text, which must stay readable through it.
+UNDERLINE_COLOR = QColor(250, 204, 21, 120)
 CIRCLE_COLOR = QColor(244, 63, 94, 235)  # coral red
-UNDERLINE_WIDTH = 5.0
+UNDERLINE_WIDTH = 3.5
+UNDERLINE_GAP = 1.5  # from the bottom of the text to the stroke's baseline
+UNDERLINE_WOBBLE = 1.9  # most the wavy stroke strays from its baseline (1.3 + 0.6)
+UNDERLINE_RISE = 1.2  # the stroke drops this much towards its end
 CIRCLE_WIDTH = 2.8
 UNDERLINE_DRAW_SECONDS = 0.45
 CIRCLE_DRAW_SECONDS = 0.6
@@ -44,8 +49,9 @@ CLEAR_FADE_SECONDS = 0.2
 FRAME_INTERVAL_MS = 16
 LINGER_CHECK_INTERVAL_MS = 100
 LINK_WIDTH = 2.4
-# rounded_box_points pads each target by 6 px, so two targets closer than this would draw touching or crossing boxes.
-LINK_BOX_TOUCH_GAP = 12.0
+LINK_BOX_PADDING = 6.0  # rounded_box_points' default padding round a link's target
+# Two targets closer than this would draw touching or crossing boxes.
+LINK_BOX_TOUCH_GAP = 2 * LINK_BOX_PADDING
 
 Box = tuple[float, float, float, float]
 
@@ -65,8 +71,8 @@ def union_box(first: Box, second: Box) -> Box:
 
 
 def underline_points(left: float, right: float, text_bottom: float, seed: int, segments: int = 24) -> list[Point]:
-    """A slightly wavy line from left to right a few pixels under the text, like a quick pen stroke."""
-    baseline = text_bottom + 4.0
+    """A slightly wavy line from left to right just under the text, like a quick pen stroke."""
+    baseline = text_bottom + UNDERLINE_GAP
     phase = (seed * 2.399) % (2 * math.pi)
     points: list[Point] = []
     for index in range(segments + 1):
@@ -74,8 +80,28 @@ def underline_points(left: float, right: float, text_bottom: float, seed: int, s
         x = left + (right - left) * progress
         wobble = 1.3 * math.sin(progress * 5.0 + phase) + 0.6 * math.sin(progress * 13.0 + phase * 1.7)
         # The stroke rises a touch at the end, as a real hand does.
-        points.append((x, baseline + 1.5 + wobble + progress * 1.2))
+        points.append((x, baseline + 1.5 + wobble + progress * UNDERLINE_RISE))
     return points
+
+
+def mark_extent(kind: str, box: Box) -> Box:
+    """The area a mark's stroke covers around its target box (pen width included): what the card must stay off.
+
+    `kind` is "underline", "circle" or "link" (the link's rounded box; its line is not counted).
+    """
+    left, top, right, bottom = box
+    if kind == "underline":
+        half_pen = UNDERLINE_WIDTH / 2 + 1
+        lowest = bottom + UNDERLINE_GAP + 1.5 + UNDERLINE_WOBBLE + UNDERLINE_RISE
+        return (left - half_pen, top, right + half_pen, lowest + half_pen)
+    if kind == "circle":
+        # ring_points: radii of half the box x1.18 / x1.3 plus 8 px, drifting outward by up to ~9%.
+        center_x, center_y = (left + right) / 2, (top + bottom) / 2
+        reach_x = ((right - left) / 2 * 1.18 + 8) * 1.09 + CIRCLE_WIDTH / 2 + 1
+        reach_y = ((bottom - top) / 2 * 1.3 + 8) * 1.09 + CIRCLE_WIDTH / 2 + 1
+        return (center_x - reach_x, center_y - reach_y, center_x + reach_x, center_y + reach_y)
+    margin = LINK_BOX_PADDING + LINK_WIDTH / 2 + 1
+    return (left - margin, top - margin, right + margin, bottom + margin)
 
 
 @dataclass

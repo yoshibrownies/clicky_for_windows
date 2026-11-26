@@ -15,7 +15,7 @@ from PySide6.QtCore import QLockFile, QObject, QPoint, QRect, QStandardPaths, Si
 from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from clicky.annotations import AnnotationLayer
+from clicky.annotations import AnnotationLayer, mark_extent
 from clicky.async_runner import AsyncRunner
 from clicky.audio_capture import MicrophoneStreamer
 from clicky.card_stack import CardStack
@@ -103,6 +103,15 @@ def choose_model_for_backend(backend: str, current_model: str) -> str:
     return current_model if current_model in models else next(iter(models))
 
 
+def mark_avoid_rect(event) -> QRect | None:
+    """Where a screen mark or link box is actually drawn (global), for the card to keep off: the stroke reaches past
+    the marked box (an underline sits under the text, a circle and a link box surround it)."""
+    if event.box is None:
+        return None
+    left, top, right, bottom = mark_extent(event.kind, event.box)
+    return QRect(QPoint(int(left), int(top)), QPoint(int(right + 0.999), int(bottom + 0.999))).normalized()
+
+
 def mask_worker_url(worker_url: str) -> str:
     """The Worker has no auth, so its URL can spend the owner's API credit: never write it to logs in full."""
     parsed_url = urlparse(worker_url)
@@ -168,9 +177,9 @@ def route_card_event(cards, event) -> None:
         cards.reserve_animation(event.label)
     elif event.kind == "link":
         cards.link(event.text, event.box)
-        if event.box is not None:
-            left, top, right, bottom = event.box
-            cards.avoid(QRect(QPoint(left, top), QPoint(right, bottom)).normalized())
+        avoid_rect = mark_avoid_rect(event)
+        if avoid_rect is not None:
+            cards.avoid(avoid_rect)
 
 
 def chips_anchor(cards) -> QRect:
@@ -285,14 +294,17 @@ def main() -> int:
     def card_event(event) -> None:
         route_card_event(cards, event)
         if event.kind == "link":
+            cards.raise_cards()  # the link's box never covers card writing
             overlay.raise_()
 
     def add_mark(event) -> None:
         annotation_layer.add_mark(event)
-        if event.box is not None:
-            # Clicky can't see its card, so it may mark something underneath: the card moves out of the way.
-            left, top, right, bottom = event.box
-            cards.avoid(QRect(QPoint(left, top), QPoint(right, bottom)).normalized())
+        avoid_rect = mark_avoid_rect(event)
+        if avoid_rect is not None:
+            # Clicky can't see its card, so it may mark something underneath: the card moves out of the way, and if
+            # it can't, it stays above the mark so its writing is never covered.
+            cards.avoid(avoid_rect)
+        cards.raise_cards()
         overlay.raise_()
 
     def point_at_event(event) -> None:

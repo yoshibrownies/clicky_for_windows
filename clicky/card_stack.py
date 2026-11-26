@@ -251,6 +251,13 @@ class CardStack(QObject):
         for card in self._cards:
             card.set_enabled(enabled)
 
+    def raise_cards(self) -> None:
+        """Put the visible cards above the screen marks, so a mark the card couldn't get away from never covers its
+        writing (the buddy is raised after this and stays on top of everything)."""
+        for card in self._cards:
+            if card.isVisible():
+                card.raise_()
+
     def forget_marks(self) -> None:
         self._marks = []
         for card in self._cards:

@@ -33,6 +33,8 @@ from clicky.tts import TTSError, fetch_speech_audio
 
 logger = logging.getLogger(__name__)
 
+VOICE_WARM_UP_TEXT = "Hi."  # spoken (and thrown away) once at startup to warm the local voice up
+
 # Words AssemblyAI should expect, improving recognition of names it would otherwise mishear.
 TRANSCRIPTION_KEYTERMS = ("Clicky", "Claude", "VS Code", "GitHub", "Python", "Windows")
 
@@ -208,13 +210,20 @@ class WorkerServices:
         return await asyncio.to_thread(self._kokoro_speech.synthesize, text)
 
     async def warm_up_voice(self) -> None:
-        """Load the Kokoro model in the background at startup, so the first answer isn't slower."""
+        """Load the Kokoro model in the background at startup and speak one throwaway word, so the first answer isn't
+        slower (the first sentence otherwise also pays for starting the phonemizer and the model: ~1 s, enough to miss
+        the 14 s decision and hand the answer to the Windows voice)."""
         if not self._uses_kokoro() or self._kokoro_speech is None:
             return
         try:
             await asyncio.to_thread(self._kokoro_speech.load)
         except TTSError as load_error:
             logger.warning("Kokoro voice unavailable, Windows voice will speak instead: %s", load_error)
+            return
+        try:
+            await asyncio.to_thread(self._kokoro_speech.synthesize, VOICE_WARM_UP_TEXT)
+        except TTSError as warm_up_error:
+            logger.warning("Kokoro voice warm-up failed: %s", warm_up_error)
 
     async def aclose(self) -> None:
         self._closing = True

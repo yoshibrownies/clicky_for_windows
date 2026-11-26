@@ -19,7 +19,7 @@ from clicky.annotations import AnnotationLayer
 from clicky.async_runner import AsyncRunner
 from clicky.audio_capture import MicrophoneStreamer
 from clicky.card_stack import CardStack
-from clicky.config import AVAILABLE_MODELS, EFFORT_LEVELS, ConfigError, load_settings
+from clicky.config import BACKEND_LABELS, EFFORT_LEVELS, ConfigError, load_settings, models_for_backend
 from clicky.controller import CompanionController, PointTarget
 from clicky.dns_fallback import install_dns_fallback
 from clicky.followup_chips import FollowUpChips
@@ -95,6 +95,12 @@ def install_exception_logging() -> None:
 
     sys.excepthook = log_uncaught_exception
     threading.excepthook = log_uncaught_thread_exception
+
+
+def choose_model_for_backend(backend: str, current_model: str) -> str:
+    """Keep the current model if the backend offers it, else that backend's first (subscription: Claude only)."""
+    models = models_for_backend(backend)
+    return current_model if current_model in models else next(iter(models))
 
 
 def mask_worker_url(worker_url: str) -> str:
@@ -221,8 +227,11 @@ def main() -> int:
     except (ConfigError, HotkeyParseError) as settings_error:
         show_fatal_error(str(settings_error))
         return 1
-    if settings.model not in AVAILABLE_MODELS:
-        logger.warning("CLICKY_MODEL %s isn't in the tray menu list; using it anyway", settings.model)
+    starting_model = choose_model_for_backend(settings.backend, settings.model)
+    if starting_model != settings.model:
+        logger.warning(
+            "CLICKY_MODEL %s doesn't work with %s; using %s", settings.model, settings.backend, starting_model
+        )
 
     runner = AsyncRunner()
     # Kokoro (local, free) or ElevenLabs per CLICKY_VOICE; Windows' own voice speaks when that voice can't.
@@ -236,20 +245,23 @@ def main() -> int:
         microphone_factory=MicrophoneStreamer,
         capture_screens=capture_all_screens,
         player=player,
-        model=settings.model,
+        model=starting_model,
         effort=settings.effort,
     )
+    runner.submit(services.prepare_cli(starting_model, settings.effort))
     build_info = read_build_info(PROJECT_ROOT)
     version_text = build_info.describe() if build_info else "unknown"
     tray = ClickyTray(
         hotkey_text=settings.hotkey,
-        models=AVAILABLE_MODELS,
-        selected_model=settings.model,
+        models=models_for_backend(settings.backend),
+        selected_model=starting_model,
         always_visible=overlay.always_visible,
         effort_levels=EFFORT_LEVELS,
         selected_effort=settings.effort,
         notepad_visible=True,
         version_text=version_text,
+        backends=BACKEND_LABELS,
+        selected_backend=settings.backend,
     )
     annotation_layer = AnnotationLayer()
     cards = CardStack()
@@ -380,8 +392,22 @@ def main() -> int:
     controller.state_changed.connect(on_state_for_pen_and_chips)
     chips.chosen.connect(controller.ask_typed)
 
+    def prepare_cli_for_current_settings(*_: object) -> None:
+        runner.submit(services.prepare_cli(controller.model, controller.effort))
+
+    def switch_backend(backend: str) -> None:
+        model = choose_model_for_backend(backend, controller.model)
+        controller.set_model(model)
+        tray.set_models(models_for_backend(backend), model)
+        runner.submit(services.set_backend(backend))
+        prepare_cli_for_current_settings()
+        logger.info("Pay with: %s (model %s)", backend, model)
+
     tray.model_selected.connect(controller.set_model)
     tray.effort_selected.connect(controller.set_effort)
+    tray.model_selected.connect(prepare_cli_for_current_settings)
+    tray.effort_selected.connect(prepare_cli_for_current_settings)
+    tray.backend_selected.connect(switch_backend)
     tray.notepad_toggled.connect(cards.set_enabled)
     tray.notepad_toggled.connect(lambda enabled: None if enabled else overlay.release_guide())
     tray.always_visible_toggled.connect(overlay.set_always_visible)
@@ -426,10 +452,11 @@ def main() -> int:
     overlay.show_notice(f"hi! hold {tray.pretty_hotkey} and talk to me.")
     tray.show_message("Clicky is running", f"Hold {tray.pretty_hotkey} and talk. Logs: {log_path}")
     logger.info(
-        "Clicky started (version %s, worker %s, model %s, hotkey %s)",
+        "Clicky started (version %s, worker %s, pay with %s, model %s, hotkey %s)",
         version_text,
         mask_worker_url(settings.worker_base_url),
-        settings.model,
+        settings.backend,
+        starting_model,
         settings.hotkey,
     )
     return application.exec()

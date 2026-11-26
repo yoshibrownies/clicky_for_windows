@@ -26,6 +26,24 @@ AVAILABLE_MODELS = {
 }
 
 
+# Who pays for answers. "api": the Worker's API keys (per-question credits). "subscription": the local `claude` CLI,
+# signed in with Yoshi's Claude plan (claude_cli_client.py), so no API credits. Claude models only there.
+BACKENDS = ("api", "subscription")
+DEFAULT_BACKEND = "api"
+# Tray "Pay with" menu.
+BACKEND_LABELS = {"subscription": "Subscription (no API credits)", "api": "API key"}
+SUBSCRIPTION_MODELS = {
+    "claude-opus-5-5": "Claude Opus 5.5",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5",
+    "claude-haiku-5-5": "Claude Haiku 5.5",
+}
+
+
+def models_for_backend(backend: str) -> dict[str, str]:
+    """The tray's Model menu for a backend."""
+    return SUBSCRIPTION_MODELS if backend == "subscription" else AVAILABLE_MODELS
+
+
 def is_openai_model(model: str) -> bool:
     """OpenAI models go through the Worker's /chat-openai route; everything else through /chat (Claude)."""
     return model.startswith("gpt-")
@@ -46,6 +64,7 @@ class Settings:
     effort: str
     voice_engine: str = DEFAULT_VOICE_ENGINE
     kokoro_voice: str = DEFAULT_KOKORO_VOICE
+    backend: str = DEFAULT_BACKEND
 
     @property
     def chat_url(self) -> str:
@@ -91,7 +110,12 @@ def load_settings(environment: Mapping[str, str]) -> Settings:
     if voice_engine not in VOICE_ENGINES:
         raise ConfigError(f"CLICKY_VOICE must be one of {', '.join(VOICE_ENGINES)}, got {voice_engine!r}")
 
+    backend = _read_value(environment, "CLICKY_BACKEND", DEFAULT_BACKEND).lower()
+    if backend not in BACKENDS:
+        raise ConfigError(f"CLICKY_BACKEND must be one of {', '.join(BACKENDS)}, got {backend!r}")
+
     return Settings(
+        backend=backend,
         worker_base_url=worker_url,
         hotkey=_read_value(environment, "CLICKY_HOTKEY", DEFAULT_HOTKEY).lower(),
         model=_read_value(environment, "CLICKY_MODEL", DEFAULT_MODEL),

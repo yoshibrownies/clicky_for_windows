@@ -2,7 +2,14 @@ import logging
 import sys
 import threading
 
-from clicky.app import install_exception_logging, mask_worker_url
+from clicky.app import choose_model_for_backend, install_exception_logging, mask_worker_url
+
+
+def test_choose_model_for_backend():
+    assert choose_model_for_backend("subscription", "gpt-6.1-terra") == "claude-opus-5-5"
+    assert choose_model_for_backend("subscription", "claude-haiku-5-5") == "claude-haiku-5-5"
+    assert choose_model_for_backend("api", "claude-sonnet-5-5") == "gpt-6.1-terra"
+    assert choose_model_for_backend("api", "gpt-6-luna") == "gpt-6-luna"
 
 
 def test_mask_worker_url_hides_the_spendable_host():

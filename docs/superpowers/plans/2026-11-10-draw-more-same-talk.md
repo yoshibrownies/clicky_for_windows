@@ -68,24 +68,32 @@ blocks to the card as they arrive (cards reserve a slot for them), and enforces 
 
 ```python
 def test_line_and_polyline_become_moves_and_lines():
-    d = svg_to_path_data('<svg viewBox="0 0 24 24"><line x1="2" y1="3" x2="10" y2="3"/><polyline points="1,1 5,5 9,1"/></svg>')
+    d = svg_to_path_data(
+        '<svg viewBox="0 0 24 24"><line x1="2" y1="3" x2="10" y2="3"/><polyline points="1,1 5,5 9,1"/></svg>'
+    )
     assert parse_path_data(d) and d.count("M") == 2
 
+
 def test_circle_and_rounded_rect_become_closed_curves():
-    d = svg_to_path_data('<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><rect x="2" y="2" width="8" height="6" rx="2"/></svg>')
+    d = svg_to_path_data(
+        '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><rect x="2" y="2" width="8" height="6" rx="2"/></svg>'
+    )
     subpaths = parse_path_data(d)
     xs = [x for sp in subpaths for x, _ in sp]
     assert min(xs) == pytest.approx(2, abs=0.2) and max(xs) == pytest.approx(16, abs=0.2)
+
 
 def test_arc_command_is_approximated_with_curves():
     d = svg_to_path_data('<svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 16 0"/></svg>')
     pts = [p for sp in parse_path_data(d) for p in sp]
     assert pts[0] == pytest.approx((4, 12)) and pts[-1] == pytest.approx((20, 12))
-    assert min(y for _, y in pts) == pytest.approx(4, abs=0.3)   # the top of the half circle
+    assert min(y for _, y in pts) == pytest.approx(4, abs=0.3)  # the top of the half circle
+
 
 def test_relative_and_smooth_commands():
     d = svg_to_path_data('<svg viewBox="0 0 24 24"><path d="m2 2 h4 v4 s2 2 4 0 t4 0 z"/></svg>')
     assert parse_path_data(d)
+
 
 def test_garbage_returns_none():
     assert svg_to_path_data("<svg") is None and svg_to_path_data('<svg viewBox="0 0 24 24"></svg>') is None
@@ -134,19 +142,27 @@ def test_find_icon_by_name_tag_and_words():
     assert find_icon("heat water") in {"flame", "kettle", "heater", "thermometer"}  # whichever the tags give
     assert find_icon("flibbertigibbet") is None and find_icon("") is None
 
+
 def test_icon_subpaths_accepts_words_and_keeps_hand_made_figures():
-    assert icon_subpaths("gear") == icon_subpaths("gear")          # hand-made still wins
+    assert icon_subpaths("gear") == icon_subpaths("gear")  # hand-made still wins
     subpaths = icon_subpaths("coffee cup")
     ys = [y for sp in subpaths for _, y in sp]
     xs = [x for sp in subpaths for x, _ in sp]
     assert min(ys) == pytest.approx(0, abs=1e-6) and max(max(xs) - min(xs), max(ys)) == pytest.approx(1, abs=1e-6)
 
+
 def test_step_sketch_accepts_words():
     assert parse_visual_reply("[STEP:Grind beans||coffee beans]").events[0].text == "Grind beans||coffee beans"
 
+
 def test_step_without_a_usable_sketch_gets_the_generic_marker(qt_app):
-    card = make_card(); card.add_step("A||flibbertigibbet"); card.add_step("B||")
-    assert card._blocks[0].sketch == GENERIC_STEP_MARKER_SUBPATHS and card._blocks[1].sketch == GENERIC_STEP_MARKER_SUBPATHS
+    card = make_card()
+    card.add_step("A||flibbertigibbet")
+    card.add_step("B||")
+    assert (
+        card._blocks[0].sketch == GENERIC_STEP_MARKER_SUBPATHS
+        and card._blocks[1].sketch == GENERIC_STEP_MARKER_SUBPATHS
+    )
 ```
 
 (Adjust the `heat water` expectation to the set the real tags produce, keeping it a sensible heat-related icon; say
@@ -189,24 +205,40 @@ which in the report.)
 - [ ] **Step 1: Write the failing tests** (`tests/test_motions.py`)
 
 ```python
-@pytest.mark.parametrize("kind, body, labels", [
-    ("merge", '"ada"|"ben"|"cara" => "ada, ben, cara" | with: ", "', {'"ada"', '"ben"', '"cara"', "result"}),
-    ("split", '"a,b,c" => "a"|"b"|"c" | at: ","', {'"a"', '"b"', '"c"'}),
-    ("exchange", "app -> database: SELECT items | database -> app: 3 rows", {"app", "database", "SELECT items", "3 rows"}),
-    ("change", "total = 1000 | total = 1050 | total = 1102.50", {"total"}),
-    ("compare", "a = 3, b = 7, c = 5", {"a", "b", "c"}),
-])
+@pytest.mark.parametrize(
+    "kind, body, labels",
+    [
+        ("merge", '"ada"|"ben"|"cara" => "ada, ben, cara" | with: ", "', {'"ada"', '"ben"', '"cara"', "result"}),
+        ("split", '"a,b,c" => "a"|"b"|"c" | at: ","', {'"a"', '"b"', '"c"'}),
+        (
+            "exchange",
+            "app -> database: SELECT items | database -> app: 3 rows",
+            {"app", "database", "SELECT items", "3 rows"},
+        ),
+        ("change", "total = 1000 | total = 1050 | total = 1102.50", {"total"}),
+        ("compare", "a = 3, b = 7, c = 5", {"a", "b", "c"}),
+    ],
+)
 def test_each_motion_expands_to_a_labelled_scene(kind, body, labels):
     scene = expand_motion(kind, body)
     assert scene is not None and 3 <= scene.duration <= 6
     assert all(scene.has_label(label) for label in labels)
 
-@pytest.mark.parametrize("kind, body", [
-    ("merge", "no arrow here"), ("exchange", "a -> b"), ("compare", "a = x"),
-    ("change", "a = 1 | b = 2"), ("merge", "|".join(["p"] * 7) + " => r"), ("nope", "a => b"),
-])
+
+@pytest.mark.parametrize(
+    "kind, body",
+    [
+        ("merge", "no arrow here"),
+        ("exchange", "a -> b"),
+        ("compare", "a = x"),
+        ("change", "a = 1 | b = 2"),
+        ("merge", "|".join(["p"] * 7) + " => r"),
+        ("nope", "a => b"),
+    ],
+)
 def test_bad_motion_bodies_are_dropped(kind, body):
     assert expand_motion(kind, body) is None
+
 
 def test_exchange_boxes_get_icons_when_one_matches():
     scene = expand_motion("exchange", "laptop -> database: query | database -> laptop: rows")
@@ -254,25 +286,36 @@ quotes). In `test_app_helpers.py`: a motion event reaches `cards.play_animation`
 
 ```python
 def test_pending_animation_reserves_but_does_not_hold_the_queue(qt_app):
-    card = make_card(); card.add_note("first"); card.reserve_animation("roll"); card.add_note("after")
+    card = make_card()
+    card.add_note("first")
+    card.reserve_animation("roll")
+    card.add_note("after")
     placeholder, after = card._blocks[1], card._blocks[2]
     assert placeholder.kind == "pending" and after.starts_at <= placeholder.starts_at + 0.01
 
+
 def test_scene_arriving_fills_its_slot(qt_app):
-    card = make_card(); card.reserve_animation("roll"); card.add_note("after")
+    card = make_card()
+    card.reserve_animation("roll")
+    card.add_note("after")
     assert card.fill_animation("roll", parse_scene(SCENE_JSON)) is True
     assert card._blocks[0].kind == "animation" and card._blocks[0].scene is not None
 
+
 def test_unfilled_placeholder_is_dropped_and_the_gap_closes(qt_app):
-    card = make_card(); card.reserve_animation("roll"); card.add_note("after")
-    before = card._blocks_height(); card.drop_pending(time.monotonic() + 1)
+    card = make_card()
+    card.reserve_animation("roll")
+    card.add_note("after")
+    before = card._blocks_height()
+    card.drop_pending(time.monotonic() + 1)
     assert [b.kind for b in card._blocks] == ["note"] and card._blocks_height() < before
+
 
 def test_director_delivers_late_scenes_and_ignores_strangers(qt_app):
     seen = []
     director = make_director(card_event=seen.append)  # plus cards double recording reserve/fill
     ...  # start a plan with animate(label="roll", text=""); deliver_scene("roll", json) → fill called once;
-         # deliver_scene("other", json) → ignored; after playback finished + 2 s (fake timer), drop_pending called
+    # deliver_scene("other", json) → ignored; after playback finished + 2 s (fake timer), drop_pending called
 ```
 
 Plus: `parse_visual_reply("see [ANIMATE:roll] go")` yields one animate event with `label="roll"`, `text=""`;
@@ -308,15 +351,20 @@ were never delayed.
   stream that yields chunks then waits on an event)
 
 ```python
-def test_reply_is_emitted_before_scene_blocks_finish_streaming(qt_app, runner): ...
+def test_reply_is_emitted_before_scene_blocks_finish_streaming(qt_app, runner):
+    ...
     # stream: 'hi [ANIMATE:a] there <scene name="a">{' ... (blocked) ... '}</scene>'
     # assert visuals_ready fired while the stream is still blocked; the animate event has text "" and label "a";
     # release the stream → scene_arrived("a", json) fires once
 
-def test_late_scenes_from_an_interrupted_answer_are_ignored(qt_app, runner): ...
+
+def test_late_scenes_from_an_interrupted_answer_are_ignored(qt_app, runner):
+    ...
     # emit reply, then interrupt (push-to-talk pressed), then release the stream → no scene_arrived  (Review Focus 4)
 
+
 def test_scenes_complete_before_the_reply_stay_in_the_plan(qt_app, runner): ...
+
 
 def test_answer_timing_is_logged(qt_app, runner, caplog): ...
 ```
@@ -349,14 +397,24 @@ def test_answer_timing_is_logged(qt_app, runner, caplog): ...
 - [ ] **Step 1: Write the failing tests** (fake clock + blocked stream)
 
 ```python
-def test_cut_off_speaks_up_to_the_last_full_sentence_at_15_s(qt_app, runner): ...
+def test_cut_off_speaks_up_to_the_last_full_sentence_at_15_s(qt_app, runner):
+    ...
     # stream "One. Two three" then blocks; clock passes 15 s → reply emitted with spoken_text == "One."
-def test_holding_line_when_no_sentence_is_ready_then_the_answer_follows_once(qt_app, runner): ...  # Review Focus 5
+
+
+def test_holding_line_when_no_sentence_is_ready_then_the_answer_follows_once(qt_app, runner):
+    ...  # Review Focus 5
     # stream "One two" then blocks; at 15 s player.speak_text(HOLDING_LINE) called once; release stream →
     # exactly one visuals_ready for the answer, and history gets one entry
-def test_slow_speech_audio_falls_back_to_the_windows_voice_at_15_s(qt_app, runner): ...
+
+
+def test_slow_speech_audio_falls_back_to_the_windows_voice_at_15_s(qt_app, runner):
+    ...
     # spoken part done at 2 s, fetch_speech blocks; at 15 s reply emitted with speech_audio None → speak_text(answer)
-def test_fast_answers_are_unaffected(qt_app, runner): ...
+
+
+def test_fast_answers_are_unaffected(qt_app, runner):
+    ...
     # everything ready at 3 s → no holding line, normal audio playback
 ```
 
@@ -382,13 +440,16 @@ def test_prompt_teaches_each_short_drawing_tag_with_an_example():
         assert COMPANION_SYSTEM_PROMPT.count(tag) >= 2
     assert f"up to {MAX_MOTIONS} short drawings" in COMPANION_SYSTEM_PROMPT.lower()
 
+
 def test_prompt_asks_for_a_visual_after_every_sentence_and_sketches_on_every_step():
     lowered = COMPANION_SYSTEM_PROMPT.lower()
     assert "every sentence" in lowered and "every step" in lowered and "sketch" in lowered
 
+
 def test_prompt_does_not_ask_for_shorter_answers():
     lowered = COMPANION_SYSTEM_PROMPT.lower()
     assert "fewer words" not in lowered and "shorter" not in lowered
+
 
 def test_example_steps_all_have_sketches_that_resolve_to_icons(): ...
 def test_examples_include_a_code_motion_with_a_link_and_a_second_card(): ...

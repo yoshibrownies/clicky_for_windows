@@ -156,6 +156,68 @@ def test_link_draws_line_then_box(qt_app):
     layer.close_all()
 
 
+def _link_boxes(layer):
+    return [m for w in layer.visible_windows() for m in w.marks if m.kind == "link_box"]
+
+
+def test_overlapping_link_boxes_become_one_shared_box(qt_app):
+    layer = AnnotationLayer()
+    now = time.monotonic()
+    layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, now), lambda: QPoint(100, 100))
+    layer.add_link(LinkRequest(None, "B", (580, 100, 700, 140), 2, now), lambda: QPoint(100, 300))
+    first, second = _link_boxes(layer)
+    assert first.points == second.points  # drawn as one box
+    xs = [x for x, _ in first.points]
+    ys = [y for _, y in first.points]
+    origin = layer.visible_windows()[0].screen_geometry.topLeft()
+    assert min(xs) < 500 - origin.x() and max(xs) > 700 - origin.x()  # around both targets
+    assert min(ys) < 80 - origin.y() and max(ys) > 140 - origin.y()
+    layer.close_all()
+
+
+def test_a_link_to_the_same_thing_twice_draws_one_box(qt_app):
+    layer = AnnotationLayer()
+    now = time.monotonic()
+    layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, now), lambda: QPoint(100, 100))
+    layer.add_link(LinkRequest(None, "B", (502, 82, 598, 118), 5, now), lambda: QPoint(100, 300))
+    first, second = _link_boxes(layer)
+    assert first.points == second.points
+    layer.close_all()
+
+
+def test_lines_of_merged_links_end_at_the_shared_box(qt_app):
+    layer = AnnotationLayer()
+    now = time.monotonic()
+    layer.add_link(LinkRequest(None, "A", (500, 80, 600, 120), 1, now), lambda: QPoint(100, 100))
+    layer.add_link(LinkRequest(None, "B", (580, 100, 700, 140), 2, now), lambda: QPoint(100, 110))
+    window = layer.visible_windows()[0]
+    origin = window.screen_geometry.topLeft()
+    line_b = [m for m in window.marks if m.kind == "link_line"][1]
+    assert line_b.points[-1][0] < 500 - origin.x()  # B comes from the left and stops at the shared box's edge
+    layer.close_all()
+
+
+def test_link_boxes_that_do_not_touch_stay_separate(qt_app):
+    layer = AnnotationLayer()
+    now = time.monotonic()
+    layer.add_link(LinkRequest(None, "A", (100, 80, 200, 120), 1, now), lambda: QPoint(0, 0))
+    layer.add_link(LinkRequest(None, "B", (400, 80, 500, 120), 2, now), lambda: QPoint(0, 0))
+    first, second = _link_boxes(layer)
+    assert max(x for x, _ in first.points) < min(x for x, _ in second.points)
+    layer.close_all()
+
+
+def test_removing_one_merged_link_keeps_the_other_box(qt_app):
+    layer = AnnotationLayer()
+    card_one, card_two = object(), object()
+    now = time.monotonic()
+    layer.add_link(LinkRequest(card_one, "A", (500, 80, 600, 120), 1, now), lambda: QPoint(100, 100))
+    layer.add_link(LinkRequest(card_two, "B", (580, 100, 700, 140), 2, now), lambda: QPoint(100, 300))
+    layer.remove_links_of(card_one)
+    assert len(_link_boxes(layer)) == 1
+    layer.close_all()
+
+
 def test_link_start_follows_the_anchor(qt_app):
     layer = AnnotationLayer()
     anchor = {"p": QPoint(100, 100)}

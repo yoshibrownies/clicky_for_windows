@@ -44,6 +44,24 @@ CLEAR_FADE_SECONDS = 0.2
 FRAME_INTERVAL_MS = 16
 LINGER_CHECK_INTERVAL_MS = 100
 LINK_WIDTH = 2.4
+# rounded_box_points pads each target by 6 px, so two targets closer than this would draw touching or crossing boxes.
+LINK_BOX_TOUCH_GAP = 12.0
+
+Box = tuple[float, float, float, float]
+
+
+def boxes_touch(first: Box, second: Box, gap: float = LINK_BOX_TOUCH_GAP) -> bool:
+    """Whether two target boxes are closer than `gap` (so their drawn boxes would overlap)."""
+    return (
+        first[0] - gap < second[2]
+        and second[0] - gap < first[2]
+        and first[1] - gap < second[3]
+        and second[1] - gap < first[3]
+    )
+
+
+def union_box(first: Box, second: Box) -> Box:
+    return (min(first[0], second[0]), min(first[1], second[1]), max(first[2], second[2]), max(first[3], second[3]))
 
 
 def underline_points(left: float, right: float, text_bottom: float, seed: int, segments: int = 24) -> list[Point]:
@@ -156,6 +174,9 @@ class AnnotationLayer(QObject):
         self._mark_count = 0
         self._had_marks = False
         self._links: dict[int, tuple[LinkRequest, Callable[[], QPoint], dict[int, _ScreenLayerWindow]]] = {}
+        # The box each link draws (global px) and its seed: links whose boxes would overlap share one box round all
+        # their targets, drawn identically, so they read as one outline with several lines into it.
+        self._link_boxes: dict[int, tuple[Box, int]] = {}
         self._link_count = 0
         self._finish_fade: tuple[float, float] | None = None  # (fade_at, fade_seconds) of the reply's finish()
         self._timer = QTimer(self)
@@ -216,6 +237,7 @@ class AnnotationLayer(QObject):
             return
         self._link_count += 1
         link_id = self._link_count
+        self._share_box_with_overlapping_links(link_id, request)
         start = self._read_anchor(anchor)
         windows = self._link_windows(target_screen, start)
         for window in windows.values():
@@ -224,6 +246,38 @@ class AnnotationLayer(QObject):
         self._links[link_id] = (request, anchor, windows)
         self._had_marks = True
         self._timer.start(FRAME_INTERVAL_MS)
+
+    def _share_box_with_overlapping_links(self, link_id: int, request: LinkRequest) -> None:
+        """Give the new link a box; if it would overlap boxes already showing, all of them become one box round every
+        target (the oldest link's seed), and the older links' boxes and lines move to it."""
+        box: Box = tuple(float(value) for value in request.box)
+        seed = request.seed
+        merged: set[int] = set()
+        grew = True
+        while grew:
+            grew = False
+            for other_id, (other_box, other_seed) in sorted(self._link_boxes.items()):
+                if other_id in merged or other_id not in self._links or not boxes_touch(box, other_box):
+                    continue
+                box = union_box(box, other_box)
+                if not merged or other_id < min(merged):
+                    seed = other_seed
+                merged.add(other_id)
+                grew = True
+        self._link_boxes[link_id] = (box, seed)
+        for other_id in merged:
+            self._link_boxes[other_id] = (box, seed)
+            other_request, other_anchor, other_windows = self._links[other_id]
+            start = self._read_anchor(other_anchor)
+            for window in other_windows.values():
+                for mark in window.marks:
+                    if mark.link_id != other_id:
+                        continue
+                    if mark.kind == "link_box":
+                        mark.points = rounded_box_points(self._local_box(window, box), seed)
+                    elif mark.kind == "link_line" and start is not None:
+                        mark.points = self._local_link_line(window, box, other_request.seed, start)
+                window.update()
 
     def refresh_links(self) -> None:
         """Re-read every link's anchor and move the line's start, following it across screens; no timer is started."""
@@ -243,7 +297,7 @@ class AnnotationLayer(QObject):
             for window in windows.values():
                 lines = [m for m in window.marks if m.link_id == link_id and m.kind == "link_line"]
                 if lines:
-                    lines[0].points = self._local_link_line(window, request, start)
+                    lines[0].points = self._local_link_line(window, self._box_of(link_id, request), request.seed, start)
                 else:
                     self._add_link_marks(window, link_id, request, start, template)
                 window.update()
@@ -279,12 +333,19 @@ class AnnotationLayer(QObject):
                 windows[key] = self._window_for(screen)
         return windows
 
+    def _box_of(self, link_id: int, request: LinkRequest) -> Box:
+        return self._link_boxes.get(link_id, (request.box, request.seed))[0]
+
     @staticmethod
-    def _local_link_line(window: _ScreenLayerWindow, request: LinkRequest, start: QPoint) -> list[Point]:
+    def _local_box(window: _ScreenLayerWindow, box: Box) -> Box:
         origin = window.screen_geometry.topLeft()
-        left, top, right, bottom = request.box
-        local_box = (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
-        return link_points((start.x() - origin.x(), start.y() - origin.y()), local_box, request.seed)
+        left, top, right, bottom = box
+        return (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
+
+    @classmethod
+    def _local_link_line(cls, window: _ScreenLayerWindow, box: Box, seed: int, start: QPoint) -> list[Point]:
+        origin = window.screen_geometry.topLeft()
+        return link_points((start.x() - origin.x(), start.y() - origin.y()), cls._local_box(window, box), seed)
 
     def _add_link_marks(
         self,
@@ -298,14 +359,13 @@ class AnnotationLayer(QObject):
 
         `template` is an existing mark of the link whose fade timing the new marks copy.
         """
-        origin = window.screen_geometry.topLeft()
-        left, top, right, bottom = request.box
-        local_box = (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
+        box, box_seed = self._link_boxes.get(link_id, (request.box, request.seed))
+        local_box = self._local_box(window, box)
         new_marks: list[_Mark] = []
         if start is not None:
             new_marks.append(
                 _Mark(
-                    self._local_link_line(window, request, start),
+                    self._local_link_line(window, box, request.seed, start),
                     CIRCLE_COLOR,
                     LINK_WIDTH,
                     request.started_at,
@@ -318,7 +378,7 @@ class AnnotationLayer(QObject):
         if not any(m.link_id == link_id and m.kind == "link_box" for m in window.marks):
             new_marks.append(
                 _Mark(
-                    rounded_box_points(local_box, request.seed),
+                    rounded_box_points(local_box, box_seed),
                     CIRCLE_COLOR,
                     LINK_WIDTH,
                     request.started_at + LINK_DRAW_SECONDS,
@@ -356,6 +416,7 @@ class AnnotationLayer(QObject):
             window.update()
         for link_id in gone:
             del self._links[link_id]
+            self._link_boxes.pop(link_id, None)
         self._timer.start(FRAME_INTERVAL_MS)  # one tick hides empty windows and says `emptied`
 
     def finish(self) -> None:
@@ -406,6 +467,7 @@ class AnnotationLayer(QObject):
             window.marks = [mark for mark in window.marks if not mark.is_gone(now)]
         live_links = {mark.link_id for window in self._windows.values() for mark in window.marks if mark.link_id}
         self._links = {link_id: link for link_id, link in self._links.items() if link_id in live_links}
+        self._link_boxes = {link_id: box for link_id, box in self._link_boxes.items() if link_id in live_links}
         for window in self._windows.values():
             if not window.marks:
                 if window.isVisible():

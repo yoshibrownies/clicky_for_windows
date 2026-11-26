@@ -148,6 +148,70 @@ def test_force_release_returns_machine_to_blocked_state():
     assert run(machine, [(0.7, set()), (0.8, CTRL_ALT_DOWN), (1.0, CTRL_ALT_DOWN)]) == [(1.0, PushToTalkEvent.PRESSED)]
 
 
+KEY_STUCK = 0x82  # a key Windows keeps reporting as down although nobody holds it
+
+
+def test_key_stuck_down_long_before_the_hotkey_is_ignored():
+    events = run(
+        make_machine(),
+        [
+            (0.0, {KEY_STUCK}),
+            (2.5, {KEY_STUCK}),
+            (3.0, CTRL_ALT_DOWN | {KEY_STUCK}),
+            (3.2, CTRL_ALT_DOWN | {KEY_STUCK}),
+            (3.5, {KEY_STUCK}),
+        ],
+    )
+    assert events == [(3.2, PushToTalkEvent.PRESSED), (3.5, PushToTalkEvent.RELEASED)]
+
+
+def test_key_pressed_shortly_before_the_hotkey_still_blocks_it():
+    events = run(make_machine(), [(0.0, {KEY_T}), (1.0, CTRL_ALT_DOWN | {KEY_T}), (1.3, CTRL_ALT_DOWN | {KEY_T})])
+    assert events == []
+
+
+def test_new_key_still_cancels_while_a_stuck_key_is_ignored():
+    events = run(
+        make_machine(),
+        [
+            (0.0, {KEY_STUCK}),
+            (3.0, CTRL_ALT_DOWN | {KEY_STUCK}),
+            (3.2, CTRL_ALT_DOWN | {KEY_STUCK}),
+            (3.4, CTRL_ALT_DOWN | {KEY_STUCK, KEY_T}),
+        ],
+    )
+    assert events == [(3.2, PushToTalkEvent.PRESSED), (3.4, PushToTalkEvent.CANCELLED)]
+
+
+def test_released_stuck_key_counts_as_new_when_pressed_again():
+    events = run(
+        make_machine(),
+        [(0.0, {KEY_STUCK}), (3.0, set()), (3.1, CTRL_ALT_DOWN | {KEY_STUCK}), (3.4, CTRL_ALT_DOWN | {KEY_STUCK})],
+    )
+    assert events == []
+
+
+def test_poller_scans_the_whole_keyboard_now_and_then_while_idle(monkeypatch):
+    from clicky import hotkey as hotkey_module
+    from clicky.hotkey import HotkeyPoller
+
+    poller = HotkeyPoller(parse_hotkey("ctrl+alt"), on_event=lambda event: None)
+    keys_down = {KEY_STUCK}
+    poller._get_async_key_state = lambda key: -32768 if key in keys_down else 0
+    clock = [10.0]
+    monkeypatch.setattr(hotkey_module.time, "monotonic", lambda: clock[0])
+
+    assert poller._read_pressed_keys() == frozenset({KEY_STUCK})  # first idle scan
+    keys_down.add(KEY_T)
+    clock[0] += 0.1
+    assert poller._read_pressed_keys() == frozenset({KEY_STUCK})  # between scans: the last one is reused
+    clock[0] += HotkeyPoller.IDLE_SCAN_SECONDS
+    assert poller._read_pressed_keys() == frozenset({KEY_STUCK, KEY_T})
+    keys_down |= CTRL_ALT_DOWN
+    clock[0] += 0.01
+    assert poller._read_pressed_keys() == frozenset({KEY_STUCK, KEY_T} | CTRL_ALT_DOWN)  # hotkey down: every poll
+
+
 def test_tap_detector_reports_each_press_once():
     from clicky.hotkey import TapDetector
 

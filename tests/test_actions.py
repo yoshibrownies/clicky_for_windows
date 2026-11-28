@@ -88,3 +88,18 @@ def test_localhost_http_and_dotfiles_ok(tmp_path):
     assert resolve_open_target("http://localhost:3000/x").ok
     (tmp_path / ".gitignore").write_text("x")
     assert resolve_open_target(str(tmp_path / ".gitignore")).ok
+
+
+def test_dotfiles_use_an_explicit_allowlist(tmp_path):
+    for name in (".bat", ".exe", ".cmd", ".ps1", ".vbs", ".lnk", ".url", ".reg", ".msi", ".random"):
+        (tmp_path / name).write_text("x")
+        assert not resolve_open_target(str(tmp_path / name)).ok, name
+    for name in (".gitignore", "." + "env", ".GITCONFIG"):
+        (tmp_path / name).write_text("x")
+        assert resolve_open_target(str(tmp_path / name)).ok, name
+
+
+def test_https_refuses_backslash_and_userinfo_spoofs():
+    assert not resolve_open_target("https://evil.com\\@good.com/").ok
+    assert not resolve_open_target("https://good.com@evil.com/").ok
+    assert not resolve_open_target("https://user:pw@good.com/").ok

@@ -32,6 +32,23 @@ _ATTRIBUTE_PATTERN = re.compile(r'(\w+)\s*=\s*"([^"]*)"')
 _SCHEME_PATTERN = re.compile(r"[A-Za-z]{2,}:")
 _SETTINGS_PAGE_PATTERN = re.compile(r"[a-z0-9-]*")
 _LOCAL_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1"})
+_OPENABLE_DOTFILES = frozenset(
+    {
+        ".gitignore",
+        ".gitattributes",
+        ".gitconfig",
+        ".env",
+        ".editorconfig",
+        ".npmrc",
+        ".nvmrc",
+        ".prettierrc",
+        ".eslintrc",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".zshrc",
+    }
+)
 _OPENABLE_FILE_SUFFIXES = frozenset(
     {
         ".txt",
@@ -150,8 +167,12 @@ def resolve_open_target(target: str) -> OpenTarget:
         return _refuse("not a usable target")
     lowered = text.lower()
     if lowered.startswith("https://") or lowered.startswith("http://"):
+        if "\\" in text:
+            return _refuse("link contains a backslash")
         try:
             parsed = urlparse(text)
+            if "@" in parsed.netloc:
+                return _refuse("link contains a username")
             host = (parsed.hostname or "").lower()
         except ValueError:
             return _refuse("not a valid link")
@@ -185,7 +206,7 @@ def _resolve_local(text: str) -> OpenTarget:
     except OSError:
         return _refuse("not found")
     name = path.name.lower()
-    is_dotfile = name.startswith(".") and name.count(".") == 1
+    is_dotfile = name in _OPENABLE_DOTFILES
     if path.suffix.lower() in _OPENABLE_FILE_SUFFIXES or is_dotfile:
         return OpenTarget(True, expanded, expanded, is_local=True)
     return _refuse("opens a program or a file type that isn't a plain text file")

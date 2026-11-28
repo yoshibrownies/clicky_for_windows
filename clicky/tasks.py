@@ -105,6 +105,8 @@ def apply_task_update(state: TaskState | None, update: TaskUpdate) -> TaskState 
         index = state.current
         if update.current is not None:
             index = max(0, min(update.current - 1, len(steps) - 1))
+        elif update.plan is not None and not state.finished:
+            index = min(index, len(steps) - 1)
         kept_check = state.check if index == state.current else ""
         check = kept_check if update.check is None else update.check
         new = replace(state, steps=steps, current=index, check=check)

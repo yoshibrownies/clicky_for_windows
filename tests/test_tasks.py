@@ -59,6 +59,13 @@ def test_current_is_clamped_to_the_plan():
     assert apply_task_update(state, TaskUpdate(current=0)).current == 0
 
 
+def test_shorter_replan_clamps_the_current_step():
+    state = TaskState("g", ("a", "b", "c", "d"), 3)
+    new = apply_task_update(state, TaskUpdate(plan=("a", "b")))
+    assert new.current == 1 and not new.finished
+    assert "2. b (current)" in task_context_text(new)
+
+
 def test_taskdone_finishes_with_every_step_done():
     new = apply_task_update(TaskState("g", ("a", "b"), 1), TaskUpdate(done="all set"))
     assert new.finished and new.current == 2 and new.finished_text == "all set"

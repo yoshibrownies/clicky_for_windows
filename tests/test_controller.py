@@ -4,11 +4,13 @@ import time
 import pytest
 from PySide6.QtCore import QCoreApplication
 
+from clicky.actions import Action
 from clicky.async_runner import AsyncRunner
 from clicky.claude_client import ClaudeStreamError, StreamFinished, TextDelta
 from clicky.controller import CompanionController, CompanionState, resolve_point_target, visible_reply_text
-from clicky.prompts import CUT_OFF_MARKER, REFUSAL_SPOKEN_REPLY
+from clicky.prompts import COMPANION_SYSTEM_PROMPT, CUT_OFF_MARKER, REFUSAL_SPOKEN_REPLY
 from clicky.screens import ScreenCapture, ScreenGeometry
+from clicky.tasks import TaskState, task_context_text
 
 
 @pytest.fixture
@@ -1751,3 +1753,283 @@ def test_spoken_part_ends_at_the_first_copy_block(qt_app, runner):
     wait_until(lambda: controller.state is CompanionState.RESPONDING)
     assert services.spoken == ["click save."]
     assert not any("<copy" in text for text in recorded["replies"])
+
+
+# ---------- guided tasks: task state, turn context, step commands, actions, read and ask ----------
+
+
+def user_text(services, index=0):
+    return services.request_bodies[index]["messages"][-1]["content"][-1]["text"]
+
+
+def settle(runner):
+    """Let the interaction coroutine finish and deliver every queued signal."""
+    wait_until(lambda: runner.in_flight_count == 0)
+    for _ in range(20):
+        QCoreApplication.processEvents()
+        time.sleep(0.005)
+
+
+def test_task_context_goes_in_the_user_message_not_history(qt_app, runner):
+    services = FakeServices(reply_chunks=("ok.",))
+    controller, *_ = make_controller(runner, services)
+    controller.task = TaskState("set up git", ("check git", "set name"), 1, check="no error")
+    controller.ask_typed("done")
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    assert user_text(services).startswith("done\n\n(clicky's note, not said by the user) task in progress: set up git")
+    assert services.request_bodies[0]["system"] == COMPANION_SYSTEM_PROMPT
+    controller.handle_playback_finished()
+    assert controller.history.as_messages()[0]["content"] == "done"
+
+
+def test_without_a_task_the_user_message_is_just_the_question(qt_app, runner):
+    services = FakeServices(reply_chunks=("ok.",))
+    controller, *_ = make_controller(runner, services)
+    controller.ask_typed("hello")
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    assert user_text(services) == "hello"
+
+
+def test_openai_requests_carry_the_task_context_too(qt_app, runner):
+    services = FakeServices(reply_chunks=("ok.",))
+    controller, *_ = make_controller(runner, services)
+    controller.set_model("gpt-6.1-terra")
+    controller.task = TaskState("g", ("a", "b"), 0)
+    controller.ask_typed("done")
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    assert user_text(services) == "done\n\n" + task_context_text(controller.task)
+
+
+def test_spoken_question_carries_the_task_context(qt_app, runner):
+    services = FakeServices(reply_chunks=("ok.",))
+    controller, *_ = make_controller(runner, services)
+    controller.task = TaskState("set up git", ("check git", "set name"), 0, check="a version number")
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    text = user_text(services)
+    assert text.startswith("where's the save button\n\n")
+    assert text.endswith(task_context_text(controller.task))
+    controller.handle_playback_finished()
+    assert controller.history.as_messages()[0]["content"] == "where's the save button"
+
+
+def test_reply_task_tags_update_the_task(qt_app, runner):
+    services = FakeServices(reply_chunks=("open settings. [TASK:g] [PLAN:a; b] [CURRENT:1] [CHECK:c]",))
+    controller, *_ = make_controller(runner, services)
+    changes = []
+    controller.task_changed.connect(changes.append)
+    controller.ask_typed("help me")
+    wait_until(lambda: changes)
+    assert changes[-1] == TaskState("g", ("a", "b"), 0, "c") == controller.task
+
+
+def test_a_reply_without_task_tags_leaves_the_task_alone(qt_app, runner):
+    services = FakeServices(reply_chunks=("ok.",))
+    controller, *_ = make_controller(runner, services)
+    task = TaskState("g", ("a", "b"), 1)
+    controller.task = task
+    changes = []
+    controller.task_changed.connect(changes.append)
+    controller.ask_typed("hi")
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    settle(runner)
+    assert changes == [] and controller.task == task
+
+
+def test_back_is_applied_before_the_turn(qt_app, runner):
+    services = FakeServices(reply_chunks=("ok.",))
+    controller, *_ = make_controller(runner, services)
+    controller.task = TaskState("g", ("a", "b", "c"), 2)
+    changes = []
+    controller.task_changed.connect(changes.append)
+    controller.handle_step_command("back")
+    assert changes == [TaskState("g", ("a", "b", "c"), 1)]  # emitted before the turn starts
+    wait_until(lambda: services.request_bodies)
+    assert controller.task.current == 1
+    assert "go back a step" in user_text(services) and "2. b (current" in user_text(services)
+
+
+def test_done_and_repeat_change_nothing_locally(qt_app, runner):
+    services = FakeServices(reply_chunks=("ok.",))
+    controller, *_ = make_controller(runner, services)
+    task = TaskState("g", ("a", "b"), 0, check="c")
+    controller.task = task
+    changes = []
+    controller.task_changed.connect(changes.append)
+    controller.handle_step_command("done")
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    controller.handle_playback_finished()
+    controller.handle_step_command("repeat")
+    wait_until(lambda: len(services.request_bodies) == 2)
+    assert user_text(services, 0).startswith("done\n\n")
+    assert user_text(services, 1).startswith("say that step again\n\n")
+    assert changes == [] and controller.task == task
+
+
+def test_step_commands_need_a_task(qt_app, runner):
+    services = FakeServices()
+    controller, *_ = make_controller(runner, services)
+    controller.handle_step_command("done")
+    QCoreApplication.processEvents()
+    assert controller.state is CompanionState.IDLE
+    assert services.request_bodies == []
+
+
+def test_step_commands_are_ignored_once_the_task_is_finished_or_unknown(qt_app, runner):
+    services = FakeServices()
+    controller, *_ = make_controller(runner, services)
+    controller.task = TaskState("g", ("a", "b"), 2, finished=True, finished_text="all set")
+    for kind in ("done", "repeat", "back"):
+        controller.handle_step_command(kind)
+    controller.task = TaskState("g", ("a", "b"), 0)
+    controller.handle_step_command("skip")
+    QCoreApplication.processEvents()
+    assert controller.state is CompanionState.IDLE
+    assert services.request_bodies == []
+
+
+def test_actions_arrive_after_the_reply(qt_app, runner):
+    services = FakeServices(reply_chunks=("run it. ", '<copy label="status" how="run">git status</copy>'))
+    controller, *_ = make_controller(runner, services)
+    batches = []
+    controller.actions_ready.connect(batches.append)
+    controller.ask_typed("how")
+    wait_until(lambda: batches)
+    assert batches[0] == (Action("copy", "status", "git status", "run"),)
+
+
+def test_a_reply_without_actions_sends_none(qt_app, runner):
+    services = FakeServices(reply_chunks=("ok.",))
+    controller, *_ = make_controller(runner, services)
+    batches = []
+    controller.actions_ready.connect(batches.append)
+    controller.ask_typed("hi")
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    settle(runner)
+    assert batches == []
+
+
+def test_interrupted_reply_shows_no_actions_and_keeps_the_task(qt_app, runner):
+    services = GatedStreamServices(
+        reply_chunks=("open the display settings. ",),
+        late_chunks=("then check it. [CURRENT:2] [OPEN:display|ms-settings:display]",),
+    )
+    controller, *_ = make_controller(runner, services)
+    task = TaskState("g", ("a", "b"), 0)
+    controller.task = task
+    batches, changes = [], []
+    controller.actions_ready.connect(batches.append)
+    controller.task_changed.connect(changes.append)
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: services.request_bodies and controller.state is CompanionState.PROCESSING)
+    assert controller.stop_speaking() is True  # Esc before the reply finished streaming
+    runner.call_soon(services.release.set)
+    settle(runner)
+    assert batches == [] and changes == []
+    assert controller.task == task
+
+
+def test_actions_still_streaming_when_the_voice_is_cut_off_never_appear(qt_app, runner):
+    services = GatedStreamServices(
+        reply_chunks=("run it. ", '<copy label="status" how="run">git'), late_chunks=(" status</copy>",)
+    )
+    controller, *_ = make_controller(runner, services)
+    batches = []
+    controller.actions_ready.connect(batches.append)
+    controller.ask_typed("how")
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)  # speaking while the copy block streams
+    controller.stop_speaking()
+    runner.call_soon(services.release.set)
+    settle(runner)
+    assert batches == []
+
+
+def test_actions_queued_by_a_replaced_turn_are_dropped(qt_app, runner):
+    # The stream can finish and queue its text just before Esc cancels it: the generation check drops it.
+    controller, *_ = make_controller(runner, FakeServices())
+    batches = []
+    controller.actions_ready.connect(batches.append)
+    stale_generation = controller._generation
+    controller.ask_typed("newer question")
+    controller._reply_text_complete.emit(stale_generation, '<copy label="s" how="run">git status</copy>')
+    QCoreApplication.processEvents()
+    assert batches == []
+
+
+def test_task_tags_after_a_deadline_cut_are_lost_with_the_cut(qt_app, runner):
+    from clicky.controller import ANSWER_DEADLINE_SECONDS
+
+    services = WaitingGatedServices(reply_chunks=("One. Two [CURRENT:2] three",), late_chunks=(" four.",))
+    controller, player, clock, _, plans = clocked_controller(runner, services)
+    task = TaskState("g", ("a", "b"), 0)
+    controller.task = task
+    changes = []
+    controller.task_changed.connect(changes.append)
+    ask(controller)
+    wait_until(lambda: services.holding)
+    clock.now = ANSWER_DEADLINE_SECONDS + 0.1
+    wait_until(lambda: plans)
+    assert plans[0].spoken_text == "One."
+    runner.call_soon(services.release.set)
+    wait_until(lambda: services.finished)
+    settle(runner)
+    assert changes == [] and controller.task == task
+
+
+def test_read_and_ask_sends_the_report_and_remembers_a_summary(qt_app, runner, tmp_path):
+    path = tmp_path / "c.json"
+    path.write_text('{"a": 1,}')
+    services = FakeServices(reply_chunks=("line one has a trailing comma.",))
+    controller, _, _, recorded = make_controller(runner, services)
+    controller.read_and_ask(str(path))
+    assert controller.state is CompanionState.PROCESSING
+    assert f"reading {path}…" in recorded["transcripts"]
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    text = user_text(services)
+    assert text.startswith(f"(you asked to read {path})") and "JSON error at line 1" in text
+    body = services.request_bodies[0]
+    assert body["system"] == COMPANION_SYSTEM_PROMPT
+    assert len([block for block in body["messages"][-1]["content"] if block["type"] == "image"]) == 2
+    controller.handle_playback_finished()
+    remembered = controller.history.as_messages()[0]["content"]
+    assert remembered.startswith(f"(read {path}:") and "trailing" not in remembered
+
+
+def test_read_and_ask_puts_the_task_note_after_the_report(qt_app, runner, tmp_path):
+    path = tmp_path / "notes.txt"
+    path.write_text("hello there\n")
+    services = FakeServices(reply_chunks=("ok.",))
+    controller, *_ = make_controller(runner, services)
+    controller.task = TaskState("g", ("a", "b"), 0)
+    controller.read_and_ask(str(path))
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    text = user_text(services)
+    assert text.index("hello there") < text.index("(clicky's note, not said by the user)")
+    assert text.endswith(task_context_text(controller.task))
+
+
+def test_read_and_ask_failure_goes_idle_with_a_notice(qt_app, runner, monkeypatch):
+    def broken_read(path_text):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr("clicky.controller.read_for_model", broken_read)
+    services = FakeServices()
+    controller, _, _, recorded = make_controller(runner, services)
+    controller.read_and_ask("C:/x.txt")
+    wait_until(lambda: recorded["notices"])
+    assert controller.state is CompanionState.IDLE
+    assert "disk on fire" in recorded["notices"][-1]
+    assert services.request_bodies == []
+
+
+def test_forget_ends_the_task(qt_app, runner):
+    controller, *_ = make_controller(runner, FakeServices())
+    controller.task = TaskState("g", ("a", "b"), 0)
+    changes = []
+    controller.task_changed.connect(changes.append)
+    controller.forget()
+    assert controller.task is None and changes == [None]
+    controller.end_task()  # nothing left to end: no second signal
+    assert changes == [None]

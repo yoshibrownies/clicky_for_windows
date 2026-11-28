@@ -72,9 +72,10 @@ def test_missing_file_lists_the_nearest_folder(tmp_path, monkeypatch):
     assert not report.found and "not found" in report.text and "real app" in report.text
 
 
-def test_folder_is_a_stub_for_now(tmp_path):
+def test_folder_gets_a_project_map(tmp_path):
+    (tmp_path / "a.py").write_text("")
     report = read_for_model(str(tmp_path))
-    assert report.found and report.summary == "folder" and report.text == ""
+    assert report.found and report.summary.startswith("project map:") and "project map" in report.text
 
 
 def test_big_text_file_sends_first_lines(tmp_path):

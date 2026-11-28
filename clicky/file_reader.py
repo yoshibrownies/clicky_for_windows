@@ -388,7 +388,10 @@ def read_for_model(path_text: str) -> FileReport:
         if not path.exists():
             return _missing_report(path)
         if path.is_dir():
-            return FileReport(text="", summary="folder", found=True)  # Task 4: project map
+            from clicky.project_map import build_project_map  # lazy: project_map imports decode_text from here
+
+            map_text, map_summary = build_project_map(path)
+            return FileReport(text=f"folder {path}: project map\n{map_text}", summary=map_summary, found=True)
         return _read_file(path)
     except OSError as error:
         return FileReport(text=f"Couldn't read {path_text}: {error}", summary="read error", found=False)

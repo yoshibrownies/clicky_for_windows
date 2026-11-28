@@ -28,15 +28,26 @@ SECRET_WORDS = frozenset(
     }
 )
 
-# name (optionally quoted) separator value; horizontal whitespace only so a match never spans lines.
+# A complete quoted string; backslash escapes are allowed inside.
+_QUOTED = r"""\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'"""
+# name (optionally quoted) separator value. The name starts at a word boundary and is bounded, so a long unbroken
+# run is tried once instead of at every position. Horizontal whitespace only: a match never spans lines.
+# Value: a complete quoted string, a quote cut off by the end of the line (hidden to the end of the line), or an
+# unquoted value running to the end of the line.
 _KEY_VALUE = re.compile(
-    r"""(?P<name>["']?[A-Za-z_\-][\w.\-]*["']?)[ \t]*(?P<sep>[:=])[ \t]*"""
-    r"""(?P<value>"[^"\n]*"|'[^'\n]*'|(?:(?:Bearer|Basic|Token)[ \t]+)?[^\s,;{}\[\]"']+)""",
-    re.IGNORECASE,
+    r"""(?<![\w.\-])(?P<name>["']?[A-Za-z_\-][\w.\-]{0,79}["']?)[ \t]*(?P<sep>[:=])[ \t]*"""
+    r"""(?P<value>""" + _QUOTED + r"""|["'][^\n]*|[^\s](?:[^\n]*[^\s])?)"""
 )
-_COMMAND_LINE_FLAG = re.compile(r"(?P<flag>(?<![\w-])--?[A-Za-z][\w.\-]*)[ \t]+(?P<value>[^\s\-][^\s]*)")
+# Value of a JSON-style `"name": value` when it is not quoted: one token.
+_JSON_TOKEN = re.compile(r"""(?:(?:Bearer|Basic|Token)[ \t]+)?[^\s,;{}\[\]"']+""", re.IGNORECASE)
+_COMMAND_LINE_FLAG = re.compile(
+    r"(?P<flag>(?<![\w-])--?[A-Za-z][\w.\-]{0,79})[ \t]+(?P<value>" + _QUOTED + r"|[^\s\-][^\s]*)"
+)
+_URL_CREDENTIALS = re.compile(
+    r"(?P<head>(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]{0,20}://[^\s:/@]{1,200}:)(?P<password>[^\s/@]{1,200})(?=@)"
+)
 _ENV_LINE = re.compile(
-    r"^(?P<head>[ \t]*(?:export[ \t]+)?[A-Za-z_][\w.]*[ \t]*=[ \t]*)(?P<value>.*?)[ \t]*$", re.MULTILINE
+    r"^(?P<head>[ \t]*(?:#[ \t]*)?(?:export[ \t]+)?[A-Za-z_][\w.]*[ \t]*=[ \t]*)(?P<value>.*)$", re.MULTILINE
 )
 _PEM_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL)
 
@@ -52,7 +63,7 @@ _TOKEN_SHAPES = re.compile(
             _NOT_AFTER_NAME_CHAR + r"AIza[A-Za-z0-9_\-]{20,}",
             _NOT_AFTER_NAME_CHAR + r"glpat-[A-Za-z0-9_\-]{16,}",
             _NOT_AFTER_NAME_CHAR + r"hf_[A-Za-z0-9]{16,}",
-            _NOT_AFTER_NAME_CHAR + r"eyJ[\w\-]+\.[\w\-]+\.[\w\-]+",
+            _NOT_AFTER_NAME_CHAR + r"eyJ[\w\-]{1,2048}+\.[\w\-]{1,2048}+\.[\w\-]{1,2048}+",
         )
     )
 )
@@ -78,6 +89,8 @@ def _hide_value(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         inner = value[1:-1]
         return value[0] + hidden_marker(len(inner)) + value[-1]
+    if value[:1] in ('"', "'"):  # quote cut off by the end of the line or of the file
+        return value[0] + hidden_marker(len(value) - 1)
     return hidden_marker(len(value))
 
 
@@ -101,26 +114,38 @@ def mask_secrets(text: str, *, env_file: bool = False) -> tuple[str, int]:
 
         def hide_env(match: re.Match) -> str:
             nonlocal count
-            value = match.group("value")
-            if not value or _already_hidden(value) or match.group("head").lstrip().startswith("#"):
+            value = match.group("value").rstrip()
+            if not value or _already_hidden(value):
                 return match.group(0)
             count += 1
             return match.group("head") + _hide_value(value)
 
         text = _ENV_LINE.sub(hide_env, text)
 
-    def hide_named(match: re.Match) -> str:
-        nonlocal count
+    # `name: value` / `name = value`. Scanned by hand so that a non-secret match does not swallow the rest of
+    # its line: scanning resumes right after the separator.
+    pieces: list[str] = []
+    position = 0
+    scan_from = 0
+    while True:
+        match = _KEY_VALUE.search(text, scan_from)
+        if match is None:
+            break
         value = match.group("value")
-        if not _is_secret_name(match.group("name")) or _already_hidden(value):
-            return match.group(0)
+        name = match.group("name")
+        if name[0] in "\"'" and value[0] not in "\"'":
+            token = _JSON_TOKEN.match(value)
+            value = token.group(0) if token else ""
+        if not value or not _is_secret_name(name) or _already_hidden(value):
+            scan_from = match.end("sep")
+            continue
         count += 1
-        return text_before(match) + _hide_value(value)
-
-    def text_before(match: re.Match) -> str:
-        return match.string[match.start() : match.start("value")]
-
-    text = _KEY_VALUE.sub(hide_named, text)
+        value_start = match.start("value")
+        pieces.append(text[position:value_start])
+        pieces.append(_hide_value(value))
+        position = scan_from = value_start + len(value)
+    pieces.append(text[position:])
+    text = "".join(pieces)
 
     def hide_flag(match: re.Match) -> str:
         nonlocal count
@@ -128,9 +153,18 @@ def mask_secrets(text: str, *, env_file: bool = False) -> tuple[str, int]:
         if not _is_secret_name(match.group("flag")) or _already_hidden(value):
             return match.group(0)
         count += 1
-        return match.group("flag") + " " + hidden_marker(len(value))
+        return match.group("flag") + " " + _hide_value(value)
 
     text = _COMMAND_LINE_FLAG.sub(hide_flag, text)
+
+    def hide_url_password(match: re.Match) -> str:
+        nonlocal count
+        if _already_hidden(match.group("password")):
+            return match.group(0)
+        count += 1
+        return match.group("head") + hidden_marker(len(match.group("password")))
+
+    text = _URL_CREDENTIALS.sub(hide_url_password, text)
 
     def hide_shape(match: re.Match) -> str:
         nonlocal count

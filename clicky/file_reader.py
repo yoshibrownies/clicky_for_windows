@@ -128,7 +128,16 @@ def _strip_comments(text: str) -> str:
 
 
 def _is_absolute_windows_path(value: str) -> bool:
-    return bool(re.match(r"^(?:[A-Za-z]:[\\/]|%[^%\s]+%|~[\\/]?)", value)) and "\n" not in value and len(value) < 400
+    return (
+        bool(re.match(r"^(?:[A-Za-z]:[\\/]|%[^%\s]+%|~[\\/]?|\\\\|//)", value))
+        and "\n" not in value
+        and len(value) < 400
+    )
+
+
+def is_network_path(path: str | Path) -> bool:
+    """UNC (`\\\\server\\share`) and `//server/share` paths: touching one makes Windows authenticate over SMB."""
+    return str(path).replace("/", "\\").startswith("\\\\")
 
 
 def _walk_strings(node: object, key: str = ""):
@@ -173,9 +182,13 @@ def _check_values(parsed: object) -> list[str]:
                 else f'command "{stripped}": not on PATH for Clicky'
             )
         else:
+            expanded = expand_user_path(stripped)
+            if is_network_path(expanded) or is_network_path(stripped):
+                lines.append(f'path "{stripped}": network path, not checked')
+                continue
             try:
-                exists = expand_user_path(stripped).exists()
-            except OSError:
+                exists = expanded.exists()
+            except (OSError, ValueError):
                 exists = False
             lines.append(f'path "{stripped}": ' + ("exists" if exists else "not found"))
     if skipped:
@@ -208,9 +221,8 @@ def check_structured(path: Path, text: str, encoding: str) -> list[str]:
             parsed, ok = json.loads(text), True
             lines.append("JSON is valid.")
         except json.JSONDecodeError as error:
-            line_number, column = _json_error_position(text, error)
-            lines.append(f"JSON error at line {line_number}, column {column}: {error.msg}")
-            lines.append(_source_line(text, line_number))
+            lines.append(f"JSON error at line {error.lineno}, column {error.colno}: {error.msg}")
+            lines.append(_source_line(text, error.lineno))
             if _has_comments(text):
                 lines.append(
                     "The file has comments (// or /* */): fine for apps that accept comments, not valid strict JSON."
@@ -220,19 +232,6 @@ def check_structured(path: Path, text: str, encoding: str) -> list[str]:
     if ok:
         lines.extend(_check_values(parsed))
     return [line for line in lines if line]
-
-
-def _json_error_position(text: str, error: json.JSONDecodeError) -> tuple[int, int]:
-    """(line, column). Python 3.13 points a trailing-comma error at the comma; older versions and most
-    editors point at the closing bracket that follows it, so report that spot."""
-    position = error.pos
-    if "trailing comma" in error.msg.lower():
-        position += 1
-        while position < len(text) and text[position].isspace():
-            position += 1
-    line_number = text.count("\n", 0, position) + 1
-    column = position - (text.rfind("\n", 0, position) + 1) + 1
-    return line_number, column
 
 
 def _toml_error_line(error: tomllib.TOMLDecodeError, text: str) -> str:
@@ -280,6 +279,26 @@ def _read_chunk(path: Path, size: int, tail: bool) -> bytes:
         return handle.read(MAX_READ_BYTES)
 
 
+def _trim_partial_utf8(raw: bytes, *, start: bool, end: bool) -> bytes:
+    """Drop a UTF-8 character cut in half by a byte-limited read, so the rest still decodes as UTF-8."""
+    if start:
+        skip = 0
+        while skip < 3 and skip < len(raw) and 0x80 <= raw[skip] <= 0xBF:
+            skip += 1
+        raw = raw[skip:]
+    if end:
+        for back in range(1, min(4, len(raw)) + 1):
+            byte = raw[-back]
+            if byte < 0x80:
+                break
+            if byte >= 0xC0:  # lead byte: how many bytes does its character need?
+                needed = 2 if byte < 0xE0 else 3 if byte < 0xF0 else 4
+                if needed > back:
+                    raw = raw[:-back]
+                break
+    return raw
+
+
 def _read_file(path: Path) -> FileReport:
     size = path.stat().st_size
     is_log = path.suffix.lower() in (".log", ".txt")
@@ -295,6 +314,9 @@ def _read_file(path: Path) -> FileReport:
     if truncated and is_log:
         # A tail read starts mid-line (and mid-BOM): drop the partial first line.
         raw = raw[raw.find(b"\n") + 1 :] if b"\n" in raw else raw
+    if truncated:
+        even_length = raw[: len(raw) // 2 * 2]  # UTF-16 units are two bytes
+        raw = even_length if bom_utf16 else _trim_partial_utf8(raw, start=is_log, end=not is_log)
     text, encoding = decode_text(raw)
 
     kind = {".json": "JSON", ".jsonc": "JSON", ".toml": "TOML"}.get(path.suffix.lower(), "text")
@@ -349,6 +371,13 @@ def read_for_model(path_text: str) -> FileReport:
         if not path_text.strip():
             return FileReport(text="No file path was given.", summary="no path", found=False)
         path = expand_user_path(path_text)
+        if is_network_path(path) or is_network_path(path_text.strip().strip("\"'")):
+            return FileReport(
+                text=f"File: {path}\nNetwork paths aren't read (touching one can send Windows credentials to that "
+                "server); nothing was sent.",
+                summary="refused (network path)",
+                found=True,
+            )
         reason = _refusal_reason(path)
         if reason:
             return FileReport(

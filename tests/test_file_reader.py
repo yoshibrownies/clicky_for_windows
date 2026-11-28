@@ -12,7 +12,9 @@ def test_valid_json_report_has_numbered_masked_lines(tmp_path):
 def test_json_error_gives_line_and_column(tmp_path):
     path = tmp_path / "c.json"
     path.write_text('{\n  "a": 1,\n}')
-    assert "JSON error at line 3, column 1" in read_for_model(str(path)).text
+    text = read_for_model(str(path)).text
+    # Python's own position: the stray comma at the end of line 2.
+    assert "JSON error at line 2, column 9" in text and "trailing comma" in text.lower()
 
 
 def test_comments_are_called_out(tmp_path):
@@ -80,3 +82,29 @@ def test_big_text_file_sends_first_lines(tmp_path):
     big.write_text("".join(f"row {i}\n" for i in range(20000)))
     text = read_for_model(str(big)).text
     assert "row 299" in text and "row 300" not in text
+
+
+def test_unc_targets_are_refused_without_touching_them(monkeypatch):
+    monkeypatch.setenv("SHARE_ROOT", "\\\\evil-server\\share")
+    for target in ("\\\\evil-server\\share\\a.json", "//evil-server/share/a.json", "%SHARE_ROOT%\\a.json"):
+        report = read_for_model(target)
+        assert "aren't read" in report.text and report.found and "Content:" not in report.text, target
+
+
+def test_unc_values_inside_a_file_are_not_checked(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHARE_ROOT", "\\\\evil-server\\share")
+    path = tmp_path / "c.json"
+    # JSON-escaped: the parsed values are \\evil-server\share\x, //evil-server/share/x and %SHARE_ROOT%\x
+    path.write_text(
+        '{"a": "\\\\\\\\evil-server\\\\share\\\\x", "b": "//evil-server/share/x", "c": "%SHARE_ROOT%\\\\x"}'
+    )
+    text = read_for_model(str(path)).text
+    assert text.count("network path, not checked") == 3 and "not found" not in text
+
+
+def test_big_utf8_file_cut_mid_character_still_decodes_as_utf8(tmp_path):
+    big = tmp_path / "data.csv"
+    # 3-byte characters: 64 KiB is not a multiple of 3, so the head read ends mid-character.
+    big.write_bytes(("é€" * 40000).encode("utf-8"))
+    text = read_for_model(str(big)).text
+    assert "UTF-8" in text and "cp1252" not in text and "€" in text and "â‚¬" not in text

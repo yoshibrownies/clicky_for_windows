@@ -1742,3 +1742,12 @@ def test_without_a_clip_player_the_whole_answer_is_one_clip(qt_app, runner):
     ask(controller)
     wait_until(lambda: player.played)
     assert len(services.spoken) == 1 and len(player.played) == 1
+
+
+def test_spoken_part_ends_at_the_first_copy_block(qt_app, runner):
+    services = FakeServices(reply_chunks=("click save. ", '<copy label="x" how="run">git status</copy>'))
+    controller, player, _, recorded = make_controller(runner, services)
+    controller.ask_typed("hi")
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    assert services.spoken == ["click save."]
+    assert not any("<copy" in text for text in recorded["replies"])

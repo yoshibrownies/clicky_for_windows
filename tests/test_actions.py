@@ -1,0 +1,90 @@
+from clicky.actions import (
+    MAX_COPIES,
+    Action,
+    parse_actions,
+    resolve_open_target,
+)
+
+
+def test_copy_block_keeps_text_exactly():
+    text = 'say this. <copy label="settings" how="add">{"a": ["b"], "path": "C:\\\\Users\\\\me"}\n  next line</copy>'
+    (action,) = parse_actions(text)
+    assert action == Action("copy", "settings", '{"a": ["b"], "path": "C:\\\\Users\\\\me"}\n  next line', "add")
+
+
+def test_unknown_how_becomes_paste_and_caps_apply():
+    blocks = "".join(f'<copy label="c{i}" how="shout">x{i}</copy>' for i in range(5))
+    assert [a.how for a in parse_actions(blocks)] == ["paste"] * MAX_COPIES
+
+
+def test_open_and_read_tags_become_actions():
+    actions = parse_actions("go [OPEN:display settings|ms-settings:display] and [READ:%APPDATA%\\my app\\config.json]")
+    assert actions == (
+        Action("open", "display settings", "ms-settings:display"),
+        Action("read", "%APPDATA%\\my app\\config.json", "%APPDATA%\\my app\\config.json"),
+    )
+
+
+def test_open_without_label_uses_the_target_and_empty_copy_is_dropped():
+    assert parse_actions("[OPEN:https://git-scm.com]") == (
+        Action("open", "https://git-scm.com", "https://git-scm.com"),
+    )
+    assert parse_actions('<copy label="x">\n  </copy>') == ()
+
+
+def test_copy_text_drops_one_leading_newline_and_trailing_whitespace():
+    (action,) = parse_actions('<copy label="x" how="run">\ngit status\n\n</copy>')
+    assert action.payload == "git status" and action.how == "run"
+
+
+def test_half_streamed_copy_block_is_never_spoken():
+    from clicky.visuals import visible_text
+
+    assert visible_text('click run. <copy label="x" how="run">git sta') == "click run."
+    assert visible_text("click run. <cop") == "click run."
+
+
+def test_first_block_start_finds_copy_or_scene():
+    from clicky.visuals import first_block_start
+
+    assert first_block_start('ab <COPY label="x">y</copy> <scene name="s">{}</scene>') == 3
+    assert first_block_start("no blocks") == -1
+
+
+def test_https_link_shows_its_host():
+    target = resolve_open_target("https://git-scm.com/downloads")
+    assert target.ok and target.url == "https://git-scm.com/downloads" and target.display == "git-scm.com"
+
+
+def test_settings_page():
+    assert resolve_open_target("ms-settings:display").display == "Windows Settings: display"
+    assert not resolve_open_target("ms-settings:../../x").ok
+
+
+def test_existing_folder_and_text_file_open(tmp_path, monkeypatch):
+    (tmp_path / "my app").mkdir()
+    (tmp_path / "my app" / "config.json").write_text("{}")
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert resolve_open_target("%APPDATA%\\my app").is_local
+    assert resolve_open_target("%APPDATA%/my app/config.json").ok
+
+
+def test_refuses_programs_scripts_links_and_unc(tmp_path):
+    for name in ("run.exe", "a.bat", "a.cmd", "a.ps1", "a.vbs", "a.js", "a.py", "a.lnk", "a.url", "a.reg", "a.msi"):
+        (tmp_path / name).write_text("x")
+        assert not resolve_open_target(str(tmp_path / name)).ok, name
+    for bad in (
+        "file:///C:/Windows/notepad.exe",
+        "javascript:alert(1)",
+        "http://example.com",
+        "ftp://x",
+        "\\\\server\\share",
+        str(tmp_path / "missing.txt"),
+    ):
+        assert not resolve_open_target(bad).ok, bad
+
+
+def test_localhost_http_and_dotfiles_ok(tmp_path):
+    assert resolve_open_target("http://localhost:3000/x").ok
+    (tmp_path / ".gitignore").write_text("x")
+    assert resolve_open_target(str(tmp_path / ".gitignore")).ok

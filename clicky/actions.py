@@ -1,0 +1,191 @@
+"""Copy blocks and [OPEN:] / [READ:] tags from the model's reply, plus the allowlist for what may be opened.
+
+Parsing only: nothing here copies, opens or reads anything. A click in the panel does that, and the open
+target is checked again at click time (`resolve_open_target`).
+"""
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+from clicky.visuals import COPY_BLOCK_PATTERN, find_tags
+
+MAX_COPIES = 3
+MAX_OPENS = 3
+MAX_READS = 2
+MAX_COPY_TEXT = 4000
+MAX_COPY_LABEL = 50
+MAX_OPEN_LABEL = 40
+MAX_ACTION_TARGET = 300
+
+COPY_HOW_WORDS = {
+    "replace": "replace the whole file with it",
+    "add": "add it to what's already there",
+    "run": "paste it into a terminal",
+    "paste": "paste it where it goes",
+}
+CHOOSE_TARGET = "?"
+
+_ATTRIBUTE_PATTERN = re.compile(r'(\w+)\s*=\s*"([^"]*)"')
+_SCHEME_PATTERN = re.compile(r"[A-Za-z]{2,}:")
+_SETTINGS_PAGE_PATTERN = re.compile(r"[a-z0-9-]*")
+_LOCAL_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1"})
+_OPENABLE_FILE_SUFFIXES = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".json",
+        ".jsonc",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".log",
+        ".csv",
+        ".xml",
+        ".env",
+        ".properties",
+        ".gitconfig",
+    }
+)
+
+
+@dataclass(frozen=True)
+class Action:
+    kind: str  # "copy" | "open" | "read"
+    label: str  # copy: label attr; open: label; read: the target as written
+    payload: str  # copy: exact text; open/read: target as written
+    how: str = ""  # copy only: a COPY_HOW_WORDS key
+
+
+@dataclass(frozen=True)
+class OpenTarget:
+    ok: bool
+    url: str  # https/http URL or ms-settings: URI, or a local path string; "" when refused
+    display: str  # host, "Windows Settings: <page>", or the path
+    is_local: bool = False
+    reason: str = ""  # why it was refused
+
+
+def expand_user_path(text: str) -> Path:
+    """A path as the model writes it: %VARS% and ~ expanded, surrounding quotes stripped."""
+    cleaned = text.strip().strip("\"'").strip()
+    return Path(os.path.expanduser(os.path.expandvars(cleaned)))
+
+
+def _copy_action(match: re.Match) -> Action | None:
+    attributes = dict(_ATTRIBUTE_PATTERN.findall(match.group(1)))
+    body = match.group(2)
+    if body.startswith("\r\n"):
+        body = body[2:]
+    elif body.startswith("\n"):
+        body = body[1:]
+    body = body.rstrip()
+    if not body.strip() or len(body) > MAX_COPY_TEXT:
+        return None
+    how = attributes.get("how", "").strip().lower()
+    if how not in COPY_HOW_WORDS:
+        how = "paste"
+    label = attributes.get("label", "").strip()[:MAX_COPY_LABEL] or "text"
+    return Action("copy", label, body, how)
+
+
+def _open_action(body: str) -> Action | None:
+    label, separator, target = body.partition("|")
+    if not separator:
+        label, target = body, body
+    label, target = label.strip(), target.strip()
+    if not target or len(target) > MAX_ACTION_TARGET:
+        return None
+    return Action("open", (label or target)[:MAX_OPEN_LABEL], target)
+
+
+def _read_action(body: str) -> Action | None:
+    target = body.strip()
+    if not target or len(target) > MAX_ACTION_TARGET:
+        return None
+    return Action("read", target, target)
+
+
+def parse_actions(full_text: str) -> tuple[Action, ...]:
+    """Copy blocks, [OPEN:] and [READ:] tags in order of appearance, capped per kind."""
+    found: list[tuple[int, Action]] = []
+    for match in COPY_BLOCK_PATTERN.finditer(full_text):
+        action = _copy_action(match)
+        if action is not None:
+            found.append((match.start(), action))
+    # Blank the copy blocks (same length) so a tag written inside text to copy is never taken as an action.
+    tag_text = COPY_BLOCK_PATTERN.sub(lambda match: " " * len(match.group(0)), full_text)
+    for tag in find_tags(tag_text):
+        if not tag.closed:
+            continue
+        action = (
+            _open_action(tag.body) if tag.name == "OPEN" else _read_action(tag.body) if tag.name == "READ" else None
+        )
+        if action is not None:
+            found.append((tag.start, action))
+    found.sort(key=lambda item: item[0])
+    caps = {"copy": MAX_COPIES, "open": MAX_OPENS, "read": MAX_READS}
+    counts = {"copy": 0, "open": 0, "read": 0}
+    kept: list[Action] = []
+    for _, action in found:
+        if counts[action.kind] < caps[action.kind]:
+            counts[action.kind] += 1
+            kept.append(action)
+    return tuple(kept)
+
+
+def _refuse(reason: str) -> OpenTarget:
+    return OpenTarget(False, "", "", reason=reason)
+
+
+def resolve_open_target(target: str) -> OpenTarget:
+    """Decide whether a target may be opened: web links, Windows Settings pages, existing folders and text files."""
+    text = target.strip().strip("\"'").strip()
+    if not text or len(text) > MAX_ACTION_TARGET or any(ord(character) < 32 for character in text):
+        return _refuse("not a usable target")
+    lowered = text.lower()
+    if lowered.startswith("https://") or lowered.startswith("http://"):
+        try:
+            parsed = urlparse(text)
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            return _refuse("not a valid link")
+        if not host:
+            return _refuse("link has no host")
+        if lowered.startswith("http://") and host not in _LOCAL_HTTP_HOSTS:
+            return _refuse("only https links are opened")
+        return OpenTarget(True, text, host)
+    if lowered.startswith("ms-settings:"):
+        page = lowered[len("ms-settings:") :]
+        if not _SETTINGS_PAGE_PATTERN.fullmatch(page):
+            return _refuse("not a Windows Settings page")
+        return OpenTarget(True, "ms-settings:" + page, f"Windows Settings: {page}")
+    if _SCHEME_PATTERN.match(text):
+        return _refuse("that kind of link isn't opened")
+    return _resolve_local(text)
+
+
+def _resolve_local(text: str) -> OpenTarget:
+    if text.startswith(("\\\\", "//")):
+        return _refuse("network paths aren't opened")
+    path = expand_user_path(text)
+    expanded = str(path)
+    if expanded.startswith(("\\\\", "//")):
+        return _refuse("network paths aren't opened")
+    try:
+        if path.is_dir():
+            return OpenTarget(True, expanded, expanded, is_local=True)
+        if not path.is_file():
+            return _refuse("not found")
+    except OSError:
+        return _refuse("not found")
+    name = path.name.lower()
+    is_dotfile = name.startswith(".") and name.count(".") == 1
+    if path.suffix.lower() in _OPENABLE_FILE_SUFFIXES or is_dotfile:
+        return OpenTarget(True, expanded, expanded, is_local=True)
+    return _refuse("opens a program or a file type that isn't a plain text file")

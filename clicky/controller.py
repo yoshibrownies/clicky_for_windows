@@ -31,7 +31,7 @@ from clicky.openai_client import build_openai_chat_request_body
 from clicky.pointing import parse_point_tag
 from clicky.prompts import COMPANION_SYSTEM_PROMPT, CUT_OFF_MARKER, REFUSAL_SPOKEN_REPLY
 from clicky.screens import ScreenCapture, map_image_point_to_screen
-from clicky.visuals import extract_scene_blocks, heard_part, parse_visual_reply, visible_text
+from clicky.visuals import extract_scene_blocks, first_block_start, heard_part, parse_visual_reply, visible_text
 
 logger = logging.getLogger(__name__)
 
@@ -680,7 +680,7 @@ class CompanionController(QObject):
                     if isinstance(stream_event, TextDelta):
                         streaming.text += stream_event.text
                         if streaming.scene_start is None:
-                            scene_start = streaming.text.lower().find("<scene")
+                            scene_start = first_block_start(streaming.text)
                             if scene_start >= 0:
                                 streaming.scene_start = scene_start
                                 spoken_part_complete.set()

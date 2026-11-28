@@ -16,14 +16,47 @@ MAX_NOTES = 8
 MAX_DIAGRAMS = 1
 MAX_POINTS = 4
 MAX_ANIMATIONS = 4
+MAX_STEPS = 8
+MAX_LINKS = 4  # their own budget: links do not use up MAX_MARKS
+MAX_RINGS = 6
+MAX_CARDS = 3
+MAX_MOTIONS = 6  # short drawing tags; their own budget, separate from MAX_ANIMATIONS
+MAX_STEP_TEXT = 40
+MAX_STEP_SUBLINE = 50
+MAX_SKETCH_PATH = 300
+MAX_LINK_ITEM = 40
 # Lesson-card text blocks: (limit per reply, maximum characters)
-CARD_TEXT_TAGS = {"TITLE": (1, 40), "HEADING": (1, 60), "FORMULA": (3, 60), "FOLLOWUP": (3, 40), "HIGHLIGHT": (4, 40)}
+CARD_TEXT_TAGS = {
+    "TITLE": (1, 40),
+    "CARD": (MAX_CARDS, 40),
+    "HEADING": (1, 60),
+    "FORMULA": (3, 60),
+    "FOLLOWUP": (3, 40),
+    "HIGHLIGHT": (4, 40),
+}
 MAX_NOTE_LENGTH = 80
+# Short drawing tags: one line each, expanded into a scene by motions.expand_motion.
+MOTION_TAG_NAMES = frozenset({"MERGE", "SPLIT", "EXCHANGE", "CHANGE", "COMPARE"})
+MAX_MOTION_BODY = 600
 
 # Any [UPPERCASE:...] tag. Known kinds become events; unknown ones are still stripped from speech.
 TAG_PATTERN = re.compile(r"\[([A-Z]{2,12}):([^\[\]]*)\]")
 TAG_START_PATTERN = re.compile(r"\[([A-Z]{2,12}):")
-KNOWN_TAG_NAMES = frozenset({"POINT", "UNDERLINE", "CIRCLE", "NOTE", "DIAGRAM", "ANIMATE", *CARD_TEXT_TAGS})
+KNOWN_TAG_NAMES = frozenset(
+    {
+        "POINT",
+        "UNDERLINE",
+        "CIRCLE",
+        "NOTE",
+        "DIAGRAM",
+        "ANIMATE",
+        "STEP",
+        "LINK",
+        "RING",
+        *CARD_TEXT_TAGS,
+        *MOTION_TAG_NAMES,
+    }
+)
 # Animation scenes are JSON (which needs square brackets), so they live in blocks rather than inline tags:
 # <scene name="roll">{...}</scene>, referenced from the speech by [ANIMATE:roll].
 SCENE_BLOCK_PATTERN = re.compile(r"<scene\b([^>]*)>(.*?)</scene\s*>", re.DOTALL | re.IGNORECASE)
@@ -109,16 +142,21 @@ def visible_text(partial_text: str) -> str:
 
 
 SCREEN_SUFFIX_PATTERN = re.compile(r"^screen(\d+)$")
+SKETCH_ICON_PATTERN = re.compile(r"^[a-z][a-z \-]{0,30}$")  # 1-3 words; icons.find_icon picks the picture
+WIDE_SUFFIX_PATTERN = re.compile(r"\s*\|\s*wide\s*$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class VisualEvent:
-    kind: str  # "point" | "underline" | "circle" | "note" | "diagram"
+    kind: str  # "point" | "underline" | "circle" | "note" | "diagram" | "animate" | "title" | "heading" | "formula" |
+    # "followup" | "highlight" | "step" | "ring" | "link" | "card" | "motion"
     fraction: float
     box: tuple[int, int, int, int] | None = None  # underline/circle, screenshot pixels, (left, top, right, bottom)
     point: tuple[int, int] | None = None  # point, screenshot pixels
-    label: str = ""  # point label
-    text: str = ""  # note text or diagram spec
+    label: str = ""  # point label; "wide" on a title or card; a motion's tag name in lower case ("merge", ...)
+    text: str = (
+        ""  # note text, diagram spec, step "text|sub-line|sketch", ring/link item name, card title or motion body
+    )
     screen_number: int | None = None  # 1-based screenshot index; None = the cursor's screen
 
 
@@ -168,6 +206,40 @@ def _parse_box_tag(kind: str, body: str, fraction: float) -> VisualEvent | None:
     return VisualEvent(kind=kind, fraction=fraction, box=(left, top, right, bottom), screen_number=screen_number)
 
 
+def _truncate(text: str, maximum_length: int) -> str:
+    if len(text) > maximum_length:
+        return text[: maximum_length - 1].rstrip() + "…"
+    return text
+
+
+def _parse_step_tag(body: str, fraction: float) -> VisualEvent | None:
+    parts = (body.split("|", 2) + ["", ""])[:3]
+    text, subline, sketch = (" ".join(part.split()) for part in parts)
+    if not text:
+        return None
+    if sketch.startswith("path:"):
+        if len(sketch) - len("path:") > MAX_SKETCH_PATH or not sketch[len("path:") :].strip():
+            sketch = ""
+    elif not SKETCH_ICON_PATTERN.match(sketch):
+        sketch = ""
+    joined = f"{_truncate(text, MAX_STEP_TEXT)}|{_truncate(subline, MAX_STEP_SUBLINE)}|{sketch}"
+    return VisualEvent(kind="step", fraction=fraction, text=joined)
+
+
+def _parse_link_tag(body: str, fraction: float) -> VisualEvent | None:
+    rest, screen_number, valid = _split_screen_suffix(body)
+    if not valid:
+        return None
+    item, _, coordinates_text = rest.rpartition(":")
+    item = " ".join(item.split())
+    if not item or len(item) > MAX_LINK_ITEM:
+        return None
+    box_event = _parse_box_tag("circle", coordinates_text, fraction)  # same rules as a circle's box
+    if box_event is None:
+        return None
+    return VisualEvent(kind="link", fraction=fraction, box=box_event.box, text=item, screen_number=screen_number)
+
+
 def _parse_point_tag(body: str, fraction: float) -> VisualEvent | None:
     if body.strip().lower() == "none":
         return None
@@ -201,15 +273,32 @@ def _parse_tag(name: str, body: str, fraction: float) -> VisualEvent | None:
         if len(text) > MAX_NOTE_LENGTH:
             text = text[: MAX_NOTE_LENGTH - 1].rstrip() + "…"
         return VisualEvent(kind="note", fraction=fraction, text=text)
+    if name == "STEP":
+        return _parse_step_tag(body, fraction)
+    if name == "LINK":
+        return _parse_link_tag(body, fraction)
+    if name == "RING":
+        text = " ".join(body.split())
+        if not text or len(text) > MAX_LINK_ITEM:
+            return None
+        return VisualEvent(kind="ring", fraction=fraction, text=text)
     if name in CARD_TEXT_TAGS:
         maximum_length = CARD_TEXT_TAGS[name][1]
+        label = ""
+        if name in ("TITLE", "CARD") and WIDE_SUFFIX_PATTERN.search(body):
+            body = WIDE_SUFFIX_PATTERN.sub("", body)
+            label = "wide"
         text = " ".join(body.split())
         if not text:
             return None
-        if len(text) > maximum_length:
-            text = text[: maximum_length - 1].rstrip() + "…"
+        text = _truncate(text, maximum_length)
         # Follow-up questions are offered after the answer, wherever the model wrote them.
-        return VisualEvent(kind=name.lower(), fraction=1.0 if name == "FOLLOWUP" else fraction, text=text)
+        return VisualEvent(kind=name.lower(), fraction=1.0 if name == "FOLLOWUP" else fraction, text=text, label=label)
+    if name in MOTION_TAG_NAMES:
+        text = " ".join(body.split())
+        if not text or len(text) > MAX_MOTION_BODY:
+            return None
+        return VisualEvent(kind="motion", fraction=fraction, text=text, label=name.lower())
     if name == "DIAGRAM":
         text = " ".join(body.split())
         if "->" not in text:
@@ -294,6 +383,10 @@ def parse_visual_reply(response_text: str) -> VisualReply:
         "diagram": MAX_DIAGRAMS,
         "point": MAX_POINTS,
         "animate": MAX_ANIMATIONS,
+        "step": MAX_STEPS,
+        "ring": MAX_RINGS,
+        "link": MAX_LINKS,
+        "motion": MAX_MOTIONS,
         **{name.lower(): limit for name, (limit, _) in CARD_TEXT_TAGS.items()},
     }
     counts = {
@@ -302,14 +395,23 @@ def parse_visual_reply(response_text: str) -> VisualReply:
         "diagram": 0,
         "point": 0,
         "animate": 0,
+        "step": 0,
+        "ring": 0,
+        "link": 0,
+        "motion": 0,
         **{name.lower(): 0 for name in CARD_TEXT_TAGS},
     }
     events: list[VisualEvent] = []
     for name, body, offset in pending:
         fraction = 0.0 if total_length == 0 else min(1.0, max(0.0, offset / total_length))
         if name == "ANIMATE":
-            scene_json = scenes.get(body.strip())
-            event = VisualEvent(kind="animate", fraction=fraction, text=scene_json) if scene_json else None
+            name_wanted = body.strip()
+            # No scene block yet: the scene is still on its way, so the card keeps a slot for it (text="").
+            event = (
+                VisualEvent(kind="animate", fraction=fraction, text=scenes.get(name_wanted, ""), label=name_wanted)
+                if name_wanted
+                else None
+            )
         else:
             event = _parse_tag(name, body, fraction)
         if event is None:

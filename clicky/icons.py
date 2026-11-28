@@ -8,8 +8,11 @@ made of several short path pieces.
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from functools import cache
+from pathlib import Path
 
 from clicky.paths import Subpaths, parse_path_data
 
@@ -86,11 +89,194 @@ _ICON_PIECES: dict[str, tuple[str, ...]] = {
 ICON_NAMES: tuple[str, ...] = tuple(_ICON_PIECES)
 
 
-def icon_subpaths(name) -> Subpaths | None:
-    """The icon's normalised outline (bottom centre at 0, 0; longer side 1), or None for an unknown name."""
-    if not isinstance(name, str) or name not in _ICON_PIECES:
+LIBRARY_PATH = Path(__file__).parent / "icon_library.json"
+LIBRARY_ICON_COUNT = 2171  # Lucide icons in icon_library.json (checked by a test)
+LIBRARY_VIEWBOX = 24.0
+MAX_ICON_WORDS = 3
+_WORDS_PATTERN = re.compile(r"[a-z0-9]+")
+
+
+@cache
+def _library() -> dict[str, dict]:
+    """The converted Lucide library, read once on first use; an unreadable file means no library icons."""
+    try:
+        icons = json.loads(LIBRARY_PATH.read_text(encoding="utf-8")).get("icons", {})
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return icons if isinstance(icons, dict) else {}
+
+
+def _word_forms(word: str) -> frozenset[str]:
+    return frozenset({word, word[:-1]} if len(word) > 3 and word.endswith("s") else {word})
+
+
+STOP_WORDS = frozenset(
+    ["a", "an", "the", "of", "not", "is", "to", "and", "for", "in", "on", "with", "it", "this", "that"]
+)
+
+# Common concepts whose Lucide picture is not named after them. Checked before scoring; every target must exist
+# in the library (tested). Kept short and topic-free.
+ICON_ALIASES: dict[str, str] = {
+    "browser": "app-window",
+    "window": "app-window",
+    "internet": "globe",
+    "web": "globe",
+    "website": "globe",
+    "money": "banknote",
+    "cash": "banknote",
+    "string": "quote",
+    "text": "type",
+    "error": "circle-alert",
+    "warning": "triangle-alert",
+    "api": "plug",
+    "queue": "list-ordered",
+    "number": "hash",
+    "function": "square-function",
+    "variable": "variable",
+    "loop": "repeat",
+    "iteration": "repeat",
+    "user": "user",
+    "file": "file",
+    "folder": "folder",
+    "email": "mail",
+    "phone": "smartphone",
+    "cloud": "cloud",
+    "password": "key-round",
+    "security": "shield",
+    "time": "clock",
+    "heat": "flame",
+    "fire": "flame",
+    "water": "droplet",
+    "chart": "chart-bar",
+    "graph": "chart-bar",
+    "code": "code",
+    "idea": "lightbulb",
+    "search": "search",
+    "settings": "settings",
+    "network": "network",
+    "memory": "memory-stick",
+    "cpu": "cpu",
+    "storage": "database",
+    "gear": "cog",
+    "mug": "coffee",
+    "tea": "coffee",
+    "cup": "coffee",
+    "stack": "layers",
+    "test": "clipboard-check",
+    "cart": "shopping-cart",
+    "alarm": "alarm-clock",
+    "question": "circle-question-mark",
+    "robot": "bot",
+    "kettle": "cooking-pot",
+    "photo": "image",
+    "sync": "refresh-cw",
+}
+
+# Words with several meanings: their picture is used only when the word stands alone. With other words ("tea bag",
+# "power plant") the meaning may differ, so nothing is drawn rather than a wrong picture. Every target exists (tested).
+SOLO_ICON_ALIASES: dict[str, str] = {
+    "bag": "shopping-bag",
+    "plant": "sprout",
+    "tree": "tree-deciduous",
+}
+
+# Parts of a Lucide name that only vary the drawing (a frame, a direction, a variant number). A name made of a word
+# plus only these still pictures that word ("message-circle", "trash-2"); any other part gives it another meaning
+# ("plant-pot", "iv-bag", "file-stack", "test-tube").
+MODIFIER_PARTS = frozenset(
+    {"circle", "square", "round", "simple", "alt", "up", "down", "left", "right", "cw", "ccw", "asc", "desc", "in"}
+)
+
+
+def _plain_name_match(name: str, forms: frozenset[str]) -> bool:
+    """Whether `name` pictures the word (one of `forms`): it holds the word and otherwise only modifier parts."""
+    parts = name.split("-")
+    if not forms & set(parts):
+        return False
+    return all(part in forms or part in MODIFIER_PARTS or part.isdigit() for part in parts)
+
+
+@cache
+def find_icon(words) -> str | None:
+    """The library icon that best matches 1-3 words, or None (an unknown word draws nothing rather than a wrong
+    picture). Stop words and single letters are ignored; an alias for the whole phrase wins; then an exact name beats a
+    name holding all the words, which beats name-or-tags holding all of them (several words only, and one must be in
+    the name), which beats a partial match (most of the words, one of them a whole part of the name; never a tag alone).
+    A single word only matches a name that is the word plus modifier parts (`_plain_name_match`): "stack" never finds
+    "file-stack". Otherwise, with several words, only the last word (the head noun) counts: its alias (not a solo
+    alias), else the name equal to it, else a name that is it plus modifier parts. Rarer words count more; ties go to
+    the shorter name."""
+    if not isinstance(words, str):
         return None
-    return _build_icon(name)
+    tokens = [t for t in _WORDS_PATTERN.findall(words.lower()) if len(t) > 1 and t not in STOP_WORDS][:MAX_ICON_WORDS]
+    if not tokens:
+        return None
+    library = _library()
+    phrase = " ".join(tokens)
+    alias = ICON_ALIASES.get(phrase) or SOLO_ICON_ALIASES.get(phrase)
+    if alias in library:
+        return alias
+    wanted = [_word_forms(token) for token in tokens]
+    exact_name = "-".join(tokens)
+    several = len(tokens) > 1
+    matches = []  # (name, per-word in-name flags, per-word in-name-or-tags flags)
+    for name, entry in library.items():
+        name_tokens = set(name.split("-"))
+        tag_tokens = {tag.lower() for tag in entry.get("tags", ())}
+        in_name = [bool(forms & name_tokens) for forms in wanted]
+        in_either = [in_name[i] or bool(forms & tag_tokens) for i, forms in enumerate(wanted)]
+        if any(in_either):
+            matches.append((name, in_name, in_either))
+    rarity = [1 / max(1, sum(1 for _, _, either in matches if either[i])) for i in range(len(wanted))]
+    best: tuple | None = None
+    for name, in_name, in_either in matches:
+        if name == exact_name:
+            tier = 4
+        elif not several and not _plain_name_match(name, wanted[0]):
+            continue  # a single word inside a name with another meaning ("test" in "test-tube")
+        elif all(in_name):
+            tier = 3
+        elif several and all(in_either) and any(in_name):
+            tier = 2
+        elif any(in_name) and sum(in_either) * 2 > len(tokens):  # most words, one in the name; never a tag alone
+            tier = 1
+        else:
+            continue
+        weight = sum(rarity[i] for i, hit in enumerate(in_either) if hit)
+        score = (tier, weight, sum(in_name), -len(name), [-ord(c) for c in name])
+        if best is None or score > best[0]:
+            best = (score, name)
+    if best and best[0][0] >= 2:
+        return best[1]
+    if several:  # only the head noun (the last word) may stand for the phrase; modifiers never do
+        head = tokens[-1]
+        if ICON_ALIASES.get(head) in library:
+            return ICON_ALIASES[head]
+        forms = _word_forms(head)
+        if head in library:
+            return head
+        named = sorted((name for name in library if _plain_name_match(name, forms)), key=lambda n: (len(n), n))
+        return named[0] if named else None
+    return best[1] if best else None
+
+
+def icon_subpaths(name) -> Subpaths | None:
+    """The icon's normalised outline (bottom centre at 0, 0; longer side 1; y up), or None when nothing matches.
+    Accepts the hand-made figure names first, then any 1-3 words that find a library icon."""
+    if not isinstance(name, str):
+        return None
+    name = name.strip().lower()
+    if name in _ICON_PIECES:
+        return _build_icon(name)
+    library_name = find_icon(name)
+    return _build_library_icon(library_name) if library_name else None
+
+
+@cache
+def _build_library_icon(name: str) -> Subpaths | None:
+    parsed = parse_path_data(_library()[name].get("d", ""))
+    # Lucide is drawn y down in a 24 x 24 box; flip to y up, then normalise exactly like the hand-made figures.
+    return _normalise([[(x, LIBRARY_VIEWBOX - y) for x, y in points] for points in parsed]) if parsed else None
 
 
 @cache
@@ -100,6 +286,10 @@ def _build_icon(name: str) -> Subpaths | None:
         parsed = parse_path_data(piece)
         if parsed:
             subpaths.extend(parsed)
+    return _normalise(subpaths)
+
+
+def _normalise(subpaths: Subpaths) -> Subpaths | None:
     if not subpaths:
         return None
     # Normalise to what the drawing really covers, so every figure stands exactly on its anchor (bottom centre)

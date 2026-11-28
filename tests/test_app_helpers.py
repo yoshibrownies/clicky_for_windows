@@ -2,7 +2,28 @@ import logging
 import sys
 import threading
 
-from clicky.app import install_exception_logging, mask_worker_url
+from clicky.app import choose_model_for_backend, install_exception_logging, mask_worker_url
+
+
+def test_choose_model_for_backend():
+    assert choose_model_for_backend("subscription", "gpt-6.1-terra") == "claude-opus-5-5"
+    assert choose_model_for_backend("subscription", "claude-haiku-5-5") == "claude-haiku-5-5"
+    assert choose_model_for_backend("api", "claude-sonnet-5-5") == "gpt-6.1-terra"
+    assert choose_model_for_backend("api", "gpt-6-luna") == "gpt-6-luna"
+
+
+def test_the_card_avoids_where_a_mark_is_drawn_not_just_the_marked_box():
+    from types import SimpleNamespace
+
+    from clicky.app import mark_avoid_rect
+
+    underline = mark_avoid_rect(SimpleNamespace(kind="underline", box=(200, 300, 460, 326)))
+    assert underline.top() <= 300 and underline.bottom() > 326  # the stroke sits under the text
+    circle = mark_avoid_rect(SimpleNamespace(kind="circle", box=(200, 300, 460, 326)))
+    assert circle.left() < 200 and circle.right() > 460 and circle.top() < 300 and circle.bottom() > 326
+    link = mark_avoid_rect(SimpleNamespace(kind="link", box=(200, 300, 460, 326)))
+    assert link.left() < 200 and link.bottom() > 326  # the link's box is padded round the target
+    assert mark_avoid_rect(SimpleNamespace(kind="circle", box=None)) is None
 
 
 def test_mask_worker_url_hides_the_spendable_host():
@@ -52,3 +73,102 @@ def test_escape_stops_speech_and_clears_the_screen():
     visible["value"] = True
     handle_escape()
     assert calls == ["stop", "stop", "clear"]
+
+
+def test_clear_all_clears_every_card_and_link(qt_app):
+    from PySide6.QtTest import QTest
+
+    from clicky.annotations import AnnotationLayer
+    from clicky.app import build_clear_controls
+    from clicky.card_stack import CardStack
+
+    class Quiet:
+        def cancel(self):
+            pass
+
+        dismiss_bubble = hide_options = release_guide = cancel
+
+        def isVisible(self):  # noqa: N802 (mirrors Qt)
+            return False
+
+        has_bubble = False
+
+    stack = CardStack()
+    layer = AnnotationLayer()
+    try:
+        stack.add_note("a")
+        stack.open_card("b")
+        stack.add_note("b")
+        quiet = Quiet()
+        clear_all, _visible = build_clear_controls(quiet, layer, stack, quiet, quiet)
+        clear_all()
+        QTest.qWait(300)
+        assert not stack.is_visible()
+    finally:
+        stack.close()
+        layer.close_all()
+
+
+def test_chips_sit_under_the_last_card(qt_app):
+    from clicky.app import chips_anchor
+    from clicky.card_stack import CardStack
+
+    stack = CardStack()
+    try:
+        stack.add_note("a")
+        stack.open_card("b")
+        stack.add_note("b")
+        assert chips_anchor(stack) == stack.cards()[1].geometry()
+    finally:
+        stack.close()
+
+
+def test_route_card_event_sends_each_card_tag_to_the_stack():
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QPoint, QRect
+
+    from clicky.app import route_card_event
+
+    calls = []
+
+    class Cards:
+        def __getattr__(self, name):
+            return lambda *args: calls.append((name, *args))
+
+    def event(kind, text="", label="", box=None):
+        return SimpleNamespace(kind=kind, text=text, label=label, box=box)
+
+    cards = Cards()
+    route_card_event(cards, event("title", "Topic", "wide"))
+    route_card_event(cards, event("card", "Second"))
+    route_card_event(cards, event("step", "Mix||"))
+    route_card_event(cards, event("ring", "Mix"))
+    route_card_event(cards, event("link", "Mix", box=(10, 20, 110, 70)))
+    assert calls == [
+        ("set_title", "Topic", True),
+        ("open_card", "Second", False),
+        ("add_step", "Mix||"),
+        ("ring", "Mix"),
+        ("link", "Mix", (10, 20, 110, 70)),
+        ("avoid", QRect(QPoint(1, 11), QPoint(119, 79))),  # the link's padded box, not just its target
+    ]
+
+
+def test_route_card_event_plays_short_drawing_tags():
+    from types import SimpleNamespace
+
+    from clicky.app import route_card_event
+    from clicky.scene import Scene
+
+    played = []
+
+    class Cards:
+        def play_animation(self, scene):
+            played.append(scene)
+
+    route_card_event(Cards(), SimpleNamespace(kind="motion", label="compare", text="a = 3, b = 7", box=None))
+    route_card_event(Cards(), SimpleNamespace(kind="motion", label="compare", text="a = x", box=None))
+    route_card_event(Cards(), SimpleNamespace(kind="motion", label="nope", text="a = 3, b = 7", box=None))
+    assert len(played) == 1 and isinstance(played[0], Scene)
+    assert played[0].has_label("b")

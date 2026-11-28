@@ -30,6 +30,10 @@ VK_ESCAPE = 0x1B
 # Mouse buttons, plus codes some keyboards/drivers report spuriously.
 IGNORED_VIRTUAL_KEYS = frozenset({VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2, 0x07, 0xE7, 0xFF})
 
+# A non-hotkey key already held this long is taken as stuck (Windows sometimes reports a key nobody holds, e.g. F19
+# left "down" by some program), so it doesn't block the hotkey. Keys pressed together with the hotkey still do.
+STUCK_KEY_SECONDS = 2.0
+
 # name -> (keys that satisfy it, extra keys Windows also reports down at the same time)
 KEY_NAMES: dict[str, tuple[frozenset[int], frozenset[int]]] = {
     "ctrl": (frozenset({VK_CONTROL, VK_LCONTROL, VK_RCONTROL}), frozenset()),
@@ -105,6 +109,7 @@ class PushToTalkStateMachine:
         self._activation_delay_seconds = activation_delay_seconds
         self._state = _State.IDLE
         self._arming_started_at = 0.0
+        self._down_since: dict[int, float] = {}
 
     @property
     def is_active(self) -> bool:
@@ -116,8 +121,10 @@ class PushToTalkStateMachine:
 
     def update(self, pressed_keys: frozenset[int], now: float) -> PushToTalkEvent | None:
         relevant_keys = pressed_keys - IGNORED_VIRTUAL_KEYS
+        self._down_since = {key: self._down_since.get(key, now) for key in relevant_keys}
+        stuck_keys = {key for key, since in self._down_since.items() if now - since >= STUCK_KEY_SECONDS}
         combo_down = all(group & relevant_keys for group in self._hotkey.required_key_groups)
-        has_extra_key = bool(relevant_keys - self._hotkey.allowed_keys)
+        has_extra_key = bool(relevant_keys - self._hotkey.allowed_keys - stuck_keys)
         any_hotkey_key_down = bool(relevant_keys & self._hotkey.allowed_keys)
 
         if self._state is _State.IDLE:
@@ -162,11 +169,13 @@ class PushToTalkStateMachine:
 class HotkeyPoller:
     """Background thread polling GetAsyncKeyState and reporting push-to-talk events via a callback.
 
-    Cheap path: while no hotkey key is down only the hotkey's own keys are polled. A full keyboard scan
-    (to spot 'some other key') happens only while part of the combo is held.
+    Cheap path: while no hotkey key is down only the hotkey's own keys are polled, plus a full keyboard scan every
+    IDLE_SCAN_SECONDS so the state machine can tell a key stuck down from one pressed with the hotkey. While part of
+    the combo is held, every poll scans the whole keyboard (to spot 'some other key').
     """
 
     POLL_INTERVAL_SECONDS = 0.015
+    IDLE_SCAN_SECONDS = 0.5
 
     def __init__(
         self,
@@ -184,6 +193,8 @@ class HotkeyPoller:
         self._state_machine = PushToTalkStateMachine(hotkey, activation_delay_seconds)
         self._stop_requested = threading.Event()
         self._thread = threading.Thread(target=self._run, name="clicky-hotkey", daemon=True)
+        self._idle_keys: frozenset[int] = frozenset()
+        self._last_idle_scan_at: float | None = None
 
     def start(self) -> None:
         self._thread.start()
@@ -198,8 +209,15 @@ class HotkeyPoller:
 
     def _read_pressed_keys(self) -> frozenset[int]:
         hotkey_keys_down = {key for key in self._hotkey.watched_keys if self._is_down(key)}
-        if not hotkey_keys_down:
-            return frozenset()
+        if hotkey_keys_down:
+            return self._scan_keyboard()
+        now = time.monotonic()
+        if self._last_idle_scan_at is None or now - self._last_idle_scan_at >= self.IDLE_SCAN_SECONDS:
+            self._idle_keys = self._scan_keyboard() - self._hotkey.watched_keys
+            self._last_idle_scan_at = now
+        return self._idle_keys
+
+    def _scan_keyboard(self) -> frozenset[int]:
         return frozenset(key for key in range(1, 255) if self._is_down(key))
 
     def _run(self) -> None:

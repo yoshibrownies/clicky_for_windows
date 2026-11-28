@@ -136,3 +136,22 @@ def test_integer_tower_cannot_freeze_the_app():
 def test_rounding_functions_return_floats():
     for text in ("floor(2.7)", "ceil(2.1)", "round(2.5)"):
         assert isinstance(compile_formula(text).evaluate(0), float)
+
+
+def test_surface_formulas_can_use_x_and_y():
+    formula = compile_formula("x*y + t", variables=("t", "x", "y"))
+    assert formula is not None
+    assert formula.evaluate(1.0, 2.0, 3.0) == pytest.approx(7.0)
+
+
+def test_curve_formulas_name_their_parameter_s():
+    formula = compile_formula("2*sin(s) + t", variables=("t", "s"))
+    assert formula is not None
+    assert formula.evaluate(1.0, math.pi / 2) == pytest.approx(3.0)
+    assert compile_formula("x", variables=("t", "s")) is None  # only the names given
+
+
+def test_ordinary_formulas_still_reject_y_and_s():
+    assert compile_formula("y + 1") is None
+    assert compile_formula("s + 1") is None
+    assert evaluate("x + t", t=1.0, x=2.0) == pytest.approx(3.0)

@@ -77,7 +77,48 @@ OPTIONAL_NUMBERS = {
     "icon": {"size": 1.0, "rotate": 0.0, "draw": 1.0},
 }
 
+# 3D scenes (a "space" box instead of a 2D world): x right, y away from you, z up. Sizes are in space units except a
+# point's r and a text's size (pixels, like 2D). The 3D kinds below replace the 2D ones in such a scene.
+DEFAULT_SPACE = ((-5.0, 5.0), (-5.0, 5.0), (-5.0, 5.0))
+DEFAULT_TURN = -30.0
+DEFAULT_TILT = 20.0
+MIN_TILT = -80.0
+MAX_TILT = 85.0
+MAX_SURFACES = 2
+SURFACE_GRID = 12  # cells per side: a surface costs (grid + 1)^2 formula evaluations and grid^2 faces per frame
+MAX_POLYGON_POINTS = 12
+REQUIRED_NUMBERS_3D = {
+    "sphere": ("x", "y", "z", "r"),
+    "box": ("x", "y", "z", "w", "d", "h"),
+    "rod": ("x1", "y1", "z1", "x2", "y2", "z2", "r"),
+    "cone": ("x1", "y1", "z1", "x2", "y2", "z2", "r"),
+    "point": ("x", "y", "z"),
+    "line": ("x1", "y1", "z1", "x2", "y2", "z2"),
+    "arrow": ("x", "y", "z", "dx", "dy", "dz"),
+    "text": ("x", "y", "z"),
+    "curve": ("from", "to"),
+    "surface": (),
+    "polygon": (),
+}
+OPTIONAL_NUMBERS_3D = {"box": {"turn": 0.0}, "point": {"r": 5.0}, "text": {"size": 15.0}}
+DEFAULT_COLORS_3D = {
+    "sphere": "blue",
+    "box": "blue",
+    "rod": "gray",
+    "cone": "orange",
+    "point": "blue",
+    "line": "gray",
+    "arrow": "red",
+    "text": "black",
+    "curve": "green",
+    "surface": "teal",
+    "polygon": "purple",
+}
+PLOT_KINDS = ("plot", "curve")  # share MAX_PLOTS: both sample a formula dozens of times per frame
+
 NumberValue = Callable[[float, float], "float | None"]
+SurfaceValue = Callable[[float, float, float], "float | None"]
+Point3 = tuple[float, float, float]
 
 
 def _is_number(value) -> bool:
@@ -198,6 +239,33 @@ class SceneObject:
     opacity: NumberValue | None = None
     turn_centre_y: float = 0.0  # icons spin about their middle (half their height), not their base
     moves: bool = False  # any number is a formula or keyframes (its motion is timed from t = 0)
+    curve: tuple[NumberValue, NumberValue, NumberValue] | None = None  # a curve's x, y, z as functions of (t, s)
+    surface: SurfaceValue | None = None  # a surface's height as a function of (t, x, y)
+    surface_range: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)  # x min, x max, y min, y max
+    polygon: list[Point3] | None = None
+
+
+@dataclass
+class Space:
+    """A 3D scene's box (ranges along x, y, z) and its view: turned about the vertical, tilted to look down."""
+
+    x: tuple[float, float]
+    y: tuple[float, float]
+    z: tuple[float, float]
+    turn: NumberValue
+    tilt: NumberValue
+    floor: bool = True
+    axes: tuple[str, str, str] | None = None
+    duration: float = DEFAULT_DURATION  # the scene's: the view is fitted over every moment of it
+    fit_cache: dict = field(default_factory=dict, repr=False, compare=False)  # space.py keeps the fitted extents here
+
+    def view_at(self, t: float) -> tuple[float, float]:
+        """(turn, tilt) in degrees at time t; a failed formula gives the default, and tilt stays in a sane range."""
+        turn = self.turn(t, 0.0)
+        tilt = self.tilt(t, 0.0)
+        turn = DEFAULT_TURN if turn is None else turn
+        tilt = DEFAULT_TILT if tilt is None else max(MIN_TILT, min(MAX_TILT, tilt))
+        return turn, tilt
 
 
 @dataclass
@@ -215,6 +283,9 @@ class DrawItem:
     pivot: str = "bottom-left"
     entrance: float = 1.0  # 0..1 while easing in
     turn_centre_y: float = 0.0
+    points3d: list[Point3 | None] = field(default_factory=list)  # a polygon's corners, or a curve (None = a break)
+    surface: list[list[tuple[float, float, float | None]]] = field(default_factory=list)  # rows along y of (x, y, z)
+    trail3d: list[Point3] = field(default_factory=list)
 
 
 @dataclass
@@ -225,6 +296,7 @@ class Scene:
     axes: tuple[str, str] | None
     objects: list[SceneObject]
     captions: list[tuple[float, str]]
+    space: Space | None = None  # set for a 3D scene (then world and axes are unused)
 
     def caption_at(self, t: float) -> tuple[str, float] | None:
         current = None
@@ -294,7 +366,9 @@ def _draw_object(scene_object: SceneObject, t: float) -> DrawItem | None:
     )
     if scene_object.subpaths is not None:
         item.segments = partial_subpaths(scene_object.subpaths, max(0.0, min(1.0, values.get("draw", 1.0))))
-    if scene_object.trail and "x" in scene_object.numbers and "y" in scene_object.numbers:
+    if scene_object.trail and "z" in scene_object.numbers:
+        item.trail3d = _trail_3d(scene_object, t)
+    elif scene_object.trail and "x" in scene_object.numbers and "y" in scene_object.numbers:
         trail_start = max(0.0, scene_object.start)
         for index in range(TRAIL_SAMPLES + 1):
             sample_time = trail_start + (t - trail_start) * index / TRAIL_SAMPLES
@@ -317,26 +391,127 @@ def _draw_object(scene_object: SceneObject, t: float) -> DrawItem | None:
                     segment.append((x_value, y_value))
             if len(segment) > 1:
                 item.segments.append(segment)
+    if scene_object.curve is not None:
+        item.points3d = _sample_curve(scene_object.curve, t, values["from"], values["to"])
+    if scene_object.surface is not None:
+        item.surface = _sample_surface(scene_object.surface, scene_object.surface_range, t)
+    if scene_object.polygon is not None:
+        item.points3d = list(scene_object.polygon)
     return item
 
 
-def _parse_object(raw) -> SceneObject | None:
+def _trail_3d(scene_object: SceneObject, t: float) -> list[Point3]:
+    trail: list[Point3] = []
+    trail_start = max(0.0, scene_object.start)
+    x_of, y_of, z_of = (scene_object.numbers[name] for name in ("x", "y", "z"))
+    for index in range(TRAIL_SAMPLES + 1):
+        sample_time = trail_start + (t - trail_start) * index / TRAIL_SAMPLES
+        point = (x_of(sample_time, 0.0), y_of(sample_time, 0.0), z_of(sample_time, 0.0))
+        if None not in point:
+            trail.append(point)  # type: ignore[arg-type]
+    return trail
+
+
+def _sample_curve(
+    curve: tuple[NumberValue, NumberValue, NumberValue], t: float, low: float, high: float
+) -> list[Point3 | None]:
+    """The curve at PLOT_SAMPLES + 1 values of s from low to high; None where its formulas fail (a break)."""
+    points: list[Point3 | None] = []
+    if high <= low:
+        return points
+    for index in range(PLOT_SAMPLES + 1):
+        s = low + (high - low) * index / PLOT_SAMPLES
+        point = (curve[0](t, s), curve[1](t, s), curve[2](t, s))
+        if None in point:
+            if points and points[-1] is not None:
+                points.append(None)
+        else:
+            points.append(point)  # type: ignore[arg-type]
+    return points
+
+
+def _sample_surface(
+    height: SurfaceValue, surface_range: tuple[float, float, float, float], t: float
+) -> list[list[tuple[float, float, float | None]]]:
+    x_low, x_high, y_low, y_high = surface_range
+    rows = []
+    for row in range(SURFACE_GRID + 1):
+        y = y_low + (y_high - y_low) * row / SURFACE_GRID
+        rows.append(
+            [
+                (x, y, height(t, x, y))
+                for x in (x_low + (x_high - x_low) * column / SURFACE_GRID for column in range(SURFACE_GRID + 1))
+            ]
+        )
+    return rows
+
+
+def _parse_point_3d(raw) -> Point3 | None:
+    if isinstance(raw, list) and len(raw) == 3 and all(_is_number(value) for value in raw):
+        return float(raw[0]), float(raw[1]), float(raw[2])
+    return None
+
+
+def _parse_polygon(raw) -> list[Point3] | None:
+    if not isinstance(raw, list) or not 3 <= len(raw) <= MAX_POLYGON_POINTS:
+        return None
+    points = [_parse_point_3d(entry) for entry in raw]
+    return None if None in points else points  # type: ignore[return-value]
+
+
+def _parse_curve(raw: dict) -> tuple[NumberValue, NumberValue, NumberValue] | None:
+    formulas = []
+    for name in ("x", "y", "z"):
+        value = raw.get(name)
+        if _is_number(value):
+            formulas.append(lambda t, s, constant=float(value): constant)
+            continue
+        formula = compile_formula(value, variables=("t", "s")) if isinstance(value, str) else None
+        if formula is None:
+            return None
+        formulas.append(formula.evaluate)
+    return formulas[0], formulas[1], formulas[2]
+
+
+def _parse_object(raw, space: Space | None = None) -> SceneObject | None:
     if not isinstance(raw, dict):
         return None
+    required, optional, colors = (
+        (REQUIRED_NUMBERS_3D, OPTIONAL_NUMBERS_3D, DEFAULT_COLORS_3D)
+        if space is not None
+        else (REQUIRED_NUMBERS, OPTIONAL_NUMBERS, DEFAULT_COLORS)
+    )
     kind = raw.get("type")
-    if not isinstance(kind, str) or kind not in REQUIRED_NUMBERS:
+    if not isinstance(kind, str) or kind not in required:
         return None
     numbers: dict[str, NumberValue] = {}
-    for name in REQUIRED_NUMBERS[kind]:
+    for name in required[kind]:
         value_function = _number_property(raw.get(name))
         if value_function is None:
             return None
         numbers[name] = value_function
-    for name, default in OPTIONAL_NUMBERS.get(kind, {}).items():
+    for name, default in optional.get(kind, {}).items():
         value_function = _number_property(raw[name]) if name in raw else None
         numbers[name] = value_function or (lambda t, x, default=default: default)
 
-    default_color = DEFAULT_COLORS[kind]
+    curve = surface = polygon = None
+    surface_range = (0.0, 0.0, 0.0, 0.0)
+    if space is not None and kind == "curve":
+        curve = _parse_curve(raw)
+        if curve is None:
+            return None
+    elif space is not None and kind == "surface":
+        formula = compile_formula(raw.get("fn"), variables=("t", "x", "y")) if isinstance(raw.get("fn"), str) else None
+        if formula is None:
+            return None
+        surface = formula.evaluate
+        surface_range = (*(_parse_range(raw.get("x")) or space.x), *(_parse_range(raw.get("y")) or space.y))
+    elif space is not None and kind == "polygon":
+        polygon = _parse_polygon(raw.get("points"))
+        if polygon is None:
+            return None
+
+    default_color = colors[kind]
     color = _stepped_text_property(raw.get("color", default_color), 12, PALETTE) or (lambda t: default_color)
     text = None
     if kind == "text":
@@ -355,10 +530,10 @@ def _parse_object(raw) -> SceneObject | None:
     fill = _stepped_text_property(raw["fill"], 12, FILL_CHOICES) if kind in FILLABLE_KINDS and "fill" in raw else None
     pivot = raw.get("pivot") if raw.get("pivot") in PIVOTS else "bottom-left"
     opacity = _number_property(raw["opacity"]) if "opacity" in raw else None
-    number_names = (*REQUIRED_NUMBERS[kind], *OPTIONAL_NUMBERS.get(kind, {}), "opacity")
-    moves = kind == "plot" or any(isinstance(raw.get(name), (str, list)) for name in number_names)
+    number_names = (*required[kind], *optional.get(kind, {}), "opacity")
+    moves = kind in ("plot", "curve", "surface") or any(isinstance(raw.get(name), (str, list)) for name in number_names)
     plot_function = None
-    if kind == "plot":
+    if kind == "plot" and space is None:
         formula = compile_formula(raw.get("fn")) if isinstance(raw.get("fn"), str) else None
         if formula is None:
             return None
@@ -385,6 +560,10 @@ def _parse_object(raw) -> SceneObject | None:
         pivot=pivot,
         opacity=opacity,
         moves=moves,
+        curve=curve,
+        surface=surface,
+        surface_range=surface_range,
+        polygon=polygon,
     )
 
 
@@ -414,16 +593,23 @@ def parse_scene(text: str) -> Scene | None:
     if not isinstance(data, dict) or not isinstance(data.get("objects"), list):
         return None
 
-    objects = [parsed for parsed in (_parse_object(raw) for raw in data["objects"][: MAX_OBJECTS * 3]) if parsed]
+    space = _parse_space(data) if "space" in data else None
+    raw_objects = data["objects"][: MAX_OBJECTS * 3]
+    objects = [parsed for parsed in (_parse_object(raw, space) for raw in raw_objects) if parsed]
     objects = objects[:MAX_OBJECTS]
     plots_kept = 0
+    surfaces_kept = 0
     trails_kept = 0
     capped_objects: list[SceneObject] = []
     for scene_object in objects:
-        if scene_object.kind == "plot":
+        if scene_object.kind in PLOT_KINDS:
             if plots_kept >= MAX_PLOTS:
                 continue
             plots_kept += 1
+        if scene_object.kind == "surface":
+            if surfaces_kept >= MAX_SURFACES:
+                continue
+            surfaces_kept += 1
         if scene_object.trail:
             if trails_kept >= MAX_TRAILS:
                 scene_object.trail = False
@@ -436,6 +622,8 @@ def parse_scene(text: str) -> Scene | None:
 
     duration = float(data["duration"]) if _is_number(data.get("duration")) else DEFAULT_DURATION
     duration = max(MIN_DURATION, min(MAX_DURATION, duration))
+    if space is not None:
+        space.duration = duration
     # Nothing staged: build the still parts up in the order written, finishing early enough to be fully in by the
     # end. Moving objects keep t = 0 (their motion is timed from it) and so do ones with an end (or they might vanish).
     still_parts = [scene_object for scene_object in objects if not scene_object.moves and scene_object.end is None]
@@ -457,7 +645,7 @@ def parse_scene(text: str) -> Scene | None:
 
     axes = None
     raw_axes = data.get("axes")
-    if isinstance(raw_axes, dict):
+    if isinstance(raw_axes, dict) and space is None:
         x_label = raw_axes.get("x") if isinstance(raw_axes.get("x"), str) else ""
         y_label = raw_axes.get("y") if isinstance(raw_axes.get("y"), str) else ""
         axes = (x_label[:MAX_LABEL_LENGTH], y_label[:MAX_LABEL_LENGTH])
@@ -472,4 +660,33 @@ def parse_scene(text: str) -> Scene | None:
     captions.sort(key=lambda pair: pair[0])
 
     title = " ".join(data["title"].split())[:MAX_TITLE_LENGTH] if isinstance(data.get("title"), str) else ""
-    return Scene(title=title, duration=duration, world=world, axes=axes, objects=objects, captions=captions)
+    return Scene(
+        title=title, duration=duration, world=world, axes=axes, objects=objects, captions=captions, space=space
+    )
+
+
+def _axis_label(raw: dict, name: str) -> str:
+    value = raw.get(name)
+    return " ".join(value.split())[:MAX_LABEL_LENGTH] if isinstance(value, str) else ""
+
+
+def _parse_space(data: dict) -> Space:
+    """A 3D scene's box, view, floor and axes. Anything invalid falls back to a default, so a scene that asked for
+    space always gets one."""
+    raw_space = data.get("space") if isinstance(data.get("space"), dict) else {}
+    ranges = tuple(_parse_range(raw_space.get(name)) for name in ("x", "y", "z"))
+    x_range, y_range, z_range = ranges if None not in ranges else DEFAULT_SPACE
+    raw_view = data.get("view") if isinstance(data.get("view"), dict) else {}
+    turn = _number_property(raw_view.get("turn")) or (lambda t, x: DEFAULT_TURN)
+    tilt = _number_property(raw_view.get("tilt")) or (lambda t, x: DEFAULT_TILT)
+    raw_axes = data.get("axes")
+    axes = tuple(_axis_label(raw_axes, name) for name in ("x", "y", "z")) if isinstance(raw_axes, dict) else None
+    return Space(
+        x=x_range,
+        y=y_range,
+        z=z_range,
+        turn=turn,
+        tilt=tilt,
+        floor=data.get("floor") is not False,
+        axes=axes,  # type: ignore[arg-type]
+    )

@@ -123,6 +123,7 @@ def test_card_text_goes_to_the_card_and_followups_arrive_once_at_the_end(qt_app)
     sinks = Sinks()
     director = sinks.make_director(
         card_text=lambda kind, text: sinks.calls.append((kind, text)),
+        card_event=lambda event: sinks.calls.append((event.kind, event.text)),
         followups=lambda options: sinks.calls.append(("followups", tuple(options))),
     )
     director.start(
@@ -154,3 +155,107 @@ def test_no_followups_after_an_interruption(qt_app):
     director.cancel()
     director.on_playback_finished()
     assert not any(call[0] == "followups" for call in sinks.calls)
+
+
+def test_director_routes_new_card_events(qt_app):
+    seen = []
+    director = Sinks().make_director(card_event=seen.append)
+    events = [ScreenVisualEvent(kind=k, fraction=0.0, text="x") for k in ("title", "card", "step", "ring")]
+    events.append(ScreenVisualEvent(kind="link", fraction=0.0, text="x", box=(1, 1, 50, 50)))
+    director.start(VisualPlan("hi", tuple(events), has_audio=True))
+    assert [e.kind for e in seen] == ["title", "card", "step", "ring", "link"]
+
+
+def test_director_routes_motion_events_to_the_card(qt_app):
+    seen = []
+    director = Sinks().make_director(card_event=seen.append)
+    event = ScreenVisualEvent(kind="motion", fraction=0.0, text="a = 1, b = 2", label="compare")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    assert seen == [event]
+
+
+def test_director_delivers_late_scenes_and_ignores_strangers(qt_app):
+    import json
+
+    reserved, filled, dropped = [], [], []
+    director = Sinks().make_director(
+        card_event=lambda event: reserved.append(event.label),
+        fill_scene=lambda name, scene: filled.append(name) or True,
+        drop_pending=dropped.append,
+    )
+    scene_json = json.dumps({"duration": 1, "objects": [{"type": "circle", "x": 1, "y": 1}]})
+    event = ScreenVisualEvent(kind="animate", fraction=0.0, text="", label="roll")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    assert reserved == ["roll"]
+    director.deliver_scene("other", scene_json)
+    director.deliver_scene("roll", scene_json)
+    assert filled == ["roll"]
+    director.deliver_scene("roll", scene_json)  # already filled
+    assert filled == ["roll"]
+
+
+def test_unfilled_slot_is_dropped_a_grace_period_after_playback_finishes(qt_app, monkeypatch):
+    import clicky.visual_director as module
+
+    monkeypatch.setattr(module, "PENDING_SCENE_GRACE_SECONDS", 0.05)
+    dropped = []
+    director = Sinks().make_director(drop_pending=dropped.append)
+    event = ScreenVisualEvent(kind="animate", fraction=0.0, text="", label="roll")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    already = len(dropped)  # start() clears leftovers of an earlier reply at once
+    director.on_playback_finished()
+    assert len(dropped) == already  # the grace period isn't over yet
+    pump_until(lambda: len(dropped) > already)
+    assert len(dropped) == already + 1
+
+
+def test_start_cancels_the_grace_timer(qt_app, monkeypatch):
+    import clicky.visual_director as module
+
+    monkeypatch.setattr(module, "PENDING_SCENE_GRACE_SECONDS", 0.05)
+    dropped = []
+    director = Sinks().make_director(drop_pending=dropped.append)
+    event = ScreenVisualEvent(kind="animate", fraction=0.0, text="", label="roll")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    director.on_playback_finished()
+    director.start(VisualPlan("again", (), has_audio=True))
+    already = len(dropped)  # the new reply dropped leftovers itself
+    pump_until(lambda: len(dropped) > already, timeout=0.3)
+    assert len(dropped) == already
+
+
+def test_scene_delivered_before_its_tag_plays_when_the_tag_fires(qt_app):
+    import json
+
+    played, reserved, dropped = [], [], []
+    director = Sinks().make_director(animate=played.append, card_event=reserved.append, drop_pending=dropped.append)
+    scene_json = json.dumps({"duration": 1, "objects": [{"type": "circle", "x": 1, "y": 1}]})
+    event = ScreenVisualEvent(kind="animate", fraction=0.5, text="", label="roll")
+    director.start(VisualPlan("hi", (event,), has_audio=True))
+    director.deliver_scene("stranger", scene_json)
+    director.deliver_scene("roll", scene_json)
+    assert played == [] and reserved == []
+    director.on_progress(0.6)
+    assert played == [scene_json] and reserved == []
+    director.on_playback_finished()
+    assert director._reserved == set() and not director._grace_timer.isActive()
+    director.start(VisualPlan("again", (), has_audio=True))
+    director.deliver_scene("roll", scene_json)
+    director.on_progress(1.0)
+    assert played == [scene_json]
+
+
+def test_cancel_and_listening_clear_everything_the_reply_was_waiting_for(qt_app):
+    import json
+
+    played, dropped = [], []
+    director = Sinks().make_director(animate=played.append, drop_pending=dropped.append)
+    scene_json = json.dumps({"duration": 1, "objects": [{"type": "circle", "x": 1, "y": 1}]})
+    event = ScreenVisualEvent(kind="animate", fraction=0.5, text="", label="roll")
+    for end in (director.cancel, lambda: director.on_state("listening")):
+        director.start(VisualPlan("hi", (event,), has_audio=True))
+        director.deliver_scene("roll", scene_json)
+        before = len(dropped)
+        end()
+        assert len(dropped) == before + 1
+        assert director._early_scenes == {} and director._expected == set() and director._reserved == set()

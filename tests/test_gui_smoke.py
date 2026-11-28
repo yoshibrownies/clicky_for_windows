@@ -73,6 +73,35 @@ def test_tray_builds_menu_and_emits_model_choice(qt_app):
     assert "listening" in tray._status_action.text()
 
 
+def test_tray_backend_menu_emits_and_models_can_be_replaced(qt_app):
+    from clicky.config import BACKEND_LABELS, SUBSCRIPTION_MODELS
+    from clicky.tray import ClickyTray
+
+    tray = ClickyTray(
+        hotkey_text="ctrl+alt",
+        models=AVAILABLE_MODELS,
+        selected_model="gpt-6.1-terra",
+        always_visible=True,
+        backends=BACKEND_LABELS,
+        selected_backend="api",
+    )
+    chosen = []
+    tray.backend_selected.connect(chosen.append)
+    pay_menu = next(action.menu() for action in tray._menu.actions() if action.text() == "Pay with")
+    next(action for action in pay_menu.actions() if "Subscription" in action.text()).trigger()
+    assert chosen == ["subscription"]
+
+    models_chosen = []
+    tray.model_selected.connect(models_chosen.append)
+    tray.set_models(SUBSCRIPTION_MODELS, "claude-opus-5-5")
+    model_menu = next(action.menu() for action in tray._menu.actions() if action.text() == "Model")
+    texts = [action.text() for action in model_menu.actions()]
+    assert texts == list(SUBSCRIPTION_MODELS.values())
+    assert next(a for a in model_menu.actions() if a.isChecked()).text() == "Claude Opus 5.5"
+    next(a for a in model_menu.actions() if "Haiku" in a.text()).trigger()
+    assert models_chosen == ["claude-haiku-5-5"]
+
+
 def test_speech_player_stop_without_play_is_safe(qt_app):
     from clicky.playback import SpeechPlayer
 
@@ -204,6 +233,9 @@ def test_clear_all_reaches_every_visual_and_reports_visibility(qt_app):
 
         cancel = dismiss_bubble = hide_options = release_guide = forget_marks = clear
 
+        def is_visible(self):
+            return self.visible
+
         def isVisible(self):  # noqa: N802 (mirrors Qt)
             return self.visible
 
@@ -214,19 +246,19 @@ def test_clear_all_reaches_every_visual_and_reports_visibility(qt_app):
         def has_bubble(self):
             return self.visible
 
-    director, layer, card, chips, overlay = (
+    director, layer, cards, chips, overlay = (
         Fake("director"),
         Fake("layer"),
-        Fake("card", visible=True),
+        Fake("cards", visible=True),
         Fake("chips"),
         Fake("overlay"),
     )
-    clear_all, something_visible = build_clear_controls(director, layer, card, chips, overlay)
+    clear_all, something_visible = build_clear_controls(director, layer, cards, chips, overlay)
     assert something_visible()
     clear_all()
     # the card forgets its marks then clears; the overlay drops the bubble, then frees the buddy
-    assert calls == ["director", "layer", "card", "card", "chips", "overlay", "overlay"]
-    card.visible = False
+    assert calls == ["director", "layer", "cards", "cards", "chips", "overlay", "overlay"]
+    cards.visible = False
     assert not something_visible()
 
 

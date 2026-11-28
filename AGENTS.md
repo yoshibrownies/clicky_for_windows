@@ -15,6 +15,10 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
   upstream routes (`/chat`, `/tts`, `/transcribe-token`) unchanged. The Worker forwards no client headers.
 - Models: `gpt-*` go to `/chat-openai` (`openai_client.py`), everything else to `/chat` (`claude_client.py`). Both
   yield the same TextDelta/StreamFinished events; OpenAI finish reasons are mapped to Claude's stop-reason names.
+- Pay with (`CLICKY_BACKEND`, tray menu): `api` = the Worker routes above; `subscription` = the local `claude` CLI
+  (`claude_cli_client.py`, `claude -p` stream-json, no tools/settings, run from `%LOCALAPPDATA%\Clicky\cli`), Claude models
+  only, one spare process pre-started by `WorkerServices.prepare_cli`. Never read or pass the Claude Code login token, and
+  never fall back to the Worker when the subscription fails. Design: `docs/superpowers/specs/2026-11-25-subscription-backend-design.md`.
 - No API keys in the app, repo, tests or logs.
 - Threading: Qt objects on the GUI thread only; network on `AsyncRunner`'s loop; cross-thread results go through
   Qt signals. Screen capture (`QScreen.grabWindow`) is GUI-thread only.
@@ -36,8 +40,15 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
   `WorkerServices.fetch_speech`; model from `scripts/download_kokoro.py`, never downloaded at run time; `kokoro_onnx`
   imported lazily so tests don't need it). `CLICKY_VOICE=elevenlabs` uses the Worker's `/tts` MP3s. `VoiceOutput`
   (`system_voice.py`) plays either and falls back to Windows' own voice (Qt `QTextToSpeech`, word progress) when the
-  voice can't be made; after `quota_exceeded` ElevenLabs isn't asked again until restart. Tests use the silent `mock`
-  engine and a fake Kokoro. Design: `docs/superpowers/specs/2026-11-07-system-voice-fallback-design.md`,
+  voice can't be made; after `quota_exceeded` ElevenLabs isn't asked again until restart. Kokoro speaks sentence by
+  sentence when `services.speaks_in_sentences` and the player has `play_clips`: `controller.speech_clips` splits the
+  answer (clip 1 = first sentence, or first two if it's under 40 chars; clip 2 one sentence; merging from clip 3), and
+  `VoiceOutput.play_clips` / `append_clip` (`append_text` if a clip fails) play them as one answer with one 0-1
+  progress. 15 s rule (`ANSWER_DEADLINE_SECONDS`, decided at `ACT_BY_SECONDS` = 14 s): late spoken part → cut after
+  the last full sentence (tags after it kept) in the Windows voice; none yet → `HOLDING_LINE`, then the first full
+  sentence as soon as it exists (whole answer's voice capped at `HOLDING_VOICE_SECONDS`), or `TOO_SLOW_LINE` after
+  `HOLDING_ANSWER_SECONDS` with no history. The timing log's "first sound" is the player's real `started`. Tests use
+  the silent `mock` engine and a fake Kokoro. Design: `docs/superpowers/specs/2026-11-07-system-voice-fallback-design.md`,
   `docs/superpowers/specs/2026-11-08-kokoro-local-voice-design.md`.
 - Network: `dns_fallback.install_dns_fallback` (called in `app.main` at startup) backs up the system lookup of the Worker host
   with DNS-over-HTTPS (1.1.1.1, then 8.8.8.8) for networks that refuse `*.workers.dev`; other hosts untouched.
@@ -51,3 +62,17 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
   (drag by title bar, x to close, wheel to scroll) are the only clickable windows; they must never take keyboard focus.
   The card glides away from screen marks (`LessonCard.avoid`). Design: `docs/superpowers/specs/2026-11-06-movable-card-design.md`. Typed questions go through `CompanionController.ask_typed`.
   Design: `docs/superpowers/specs/2026-11-06-lesson-card-design.md`.
+- Steps, rings, links, cards: the prompt teaches `[STEP:]`, `[RING:]`, `[LINK:]`, `[CARD:]` and `|wide`; the STEP/LINK/RING/CARD limits
+  (`MAX_STEPS`, `MAX_LINKS`, `MAX_RINGS`, `MAX_CARDS`) in `visuals.py` must match the prompt's stated limits (tested).
+  Design: `docs/superpowers/specs/2026-11-09-steps-links-rings-cards-design.md`.
+- Draw throughout: the prompt teaches short drawing tags (`MERGE`/`SPLIT`/`EXCHANGE`/`CHANGE`/`COMPARE`, `motions.py`, up to `MAX_MOTIONS` (6), separate
+  from full scenes), a sketch on every STEP (any 1-3 words; `icons.find_icon` picks from the Lucide library) and a visual after every
+  sentence, all without shortening speech; answers start within 15 s (`ANSWER_DEADLINE_SECONDS`). Every prompt example and sketch word is
+  tested. Design: `docs/superpowers/specs/2026-11-09-draw-more-talk-less-design.md`.
+- 3D scenes: a scene with `"space"` (x right, y away, z up) is 3D (`scene.Space`, kinds in `REQUIRED_NUMBERS_3D`; 2D-only
+  kinds are skipped there). `space.py` (pure, no Qt) turns it into far-to-near flat marks (camera, meshes, lamp, back-face
+  culling, painter's algorithm) that `ScenePainter` paints; no GPU, no new dependency. A scene with axes is a 3D graph
+  (box stretched to a cube); without axes, true proportions. The fit covers every view in the scene's duration (cached).
+  Curves name their parameter `s` and surfaces use `x, y` via `compile_formula(variables=...)`; every other formula stays
+  `t, x`. Caps: curves count as plots, `MAX_SURFACES` (2) of `SURFACE_GRID` cells, and the prompt states them (tested).
+  Design: `docs/superpowers/specs/2026-11-25-3d-scenes-design.md`.

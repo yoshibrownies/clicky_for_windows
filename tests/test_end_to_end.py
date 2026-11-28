@@ -400,6 +400,7 @@ def test_lesson_card_tags_and_followups_flow_to_their_sinks(qt_app, fake_worker_
             clear=lambda: None,
             finish=lambda: received.append(("finish",)),
             card_text=lambda kind, text: received.append((kind, text)),
+            card_event=lambda event: received.append((event.kind, event.text)),
             followups=lambda options: received.append(("followups", tuple(options))),
         )
         controller.visuals_ready.connect(director.start)

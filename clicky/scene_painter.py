@@ -8,10 +8,21 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPolygonF, QTransform
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+    QRadialGradient,
+    QTransform,
+)
 
 from clicky.fonts import mono_font, ui_font
 from clicky.scene import DrawItem, Scene
+from clicky.space import Mark, build_frame, nice_ticks
 
 PIXEL_LIMIT = 10_000.0
 BOARD_COLOR = QColor(255, 255, 255)
@@ -29,24 +40,6 @@ COLORS = {
 }
 GRID_COLOR = QColor(226, 232, 240)
 AXIS_COLOR = QColor(71, 85, 105)
-
-
-def nice_ticks(low: float, high: float, target_count: int = 6) -> list[float]:
-    """Round-numbered tick positions (1, 2 or 5 times a power of ten) spanning low..high."""
-    span = high - low
-    if span <= 0 or not math.isfinite(span):
-        return [low]
-    raw_step = span / (target_count - 1)
-    magnitude = 10 ** math.floor(math.log10(raw_step))
-    normalized = raw_step / magnitude
-    step = min((1, 2, 5, 10), key=lambda candidate: abs(candidate - normalized)) * magnitude
-    first = math.ceil(low / step - 1e-9) * step
-    ticks: list[float] = []
-    value = first
-    while value <= high + step * 1e-6 and len(ticks) < 25:
-        ticks.append(round(value, 10) + 0.0)
-        value += step
-    return ticks
 
 
 class WorldMapper:
@@ -73,6 +66,26 @@ class WorldMapper:
 def _color(name: str, alpha: float = 1.0) -> QColor:
     color = QColor(COLORS.get(name, COLORS["blue"]))
     color.setAlphaF(max(0.0, min(1.0, color.alphaF() * alpha)))
+    return color
+
+
+# 3D scenes: faces are a pastel of their colour (mixed toward white by FACE_TINT), darkened by how little light falls on
+# them; edges are a darker line of the colour itself.
+FACE_TINT = 0.35
+EDGE_SHADE = 0.75
+SPACE_SIDE_MARGIN = 16
+SPACE_AXES_ROOM = 24.0
+
+
+def _lit(name: str, shade: float, alpha: float, tint: float) -> QColor:
+    """A palette colour mixed toward white by `tint`, then scaled by `shade` (1 = fully lit)."""
+    base = COLORS.get(name, COLORS["blue"])
+    shade = max(0.0, min(1.2, shade))
+    channels = [
+        min(255, int((value + (255 - value) * tint) * shade)) for value in (base.red(), base.green(), base.blue())
+    ]
+    color = QColor(*channels)
+    color.setAlphaF(max(0.0, min(1.0, alpha)))
     return color
 
 
@@ -141,6 +154,7 @@ class ScenePainter:
         self.focus_point: QPointF | None = None
         self.highlight_rect: QRectF | None = None
         self.text_rects: list[QRectF] = []  # where text and labels were placed in the last frame (kept apart)
+        self.label_rects: dict[str, QRectF] = {}  # casefolded object label -> its bounds in the last frame
         self._pending_text: list[tuple[QFont, QPointF, str, QColor]] = []
 
     def paint(
@@ -149,6 +163,7 @@ class ScenePainter:
         self.focus_point = None
         self.highlight_rect = None
         self.text_rects = []
+        self.label_rects = {}
         self._pending_text = []
         self._paint_scene(painter, area, scene, t, highlight)
         if self.focus_point is not None:
@@ -170,12 +185,7 @@ class ScenePainter:
             board.height() - top_margin - bottom_margin,
         )
 
-    def _paint_scene(
-        self, painter: QPainter, board: QRectF, scene: Scene, t: float, highlight: tuple[str, float] | None = None
-    ) -> None:
-        plot = self._plot_rect(board, scene)
-        mapper = WorldMapper(scene.world, (plot.left(), plot.top(), plot.width(), plot.height()))
-
+    def _paint_title(self, painter: QPainter, board: QRectF, scene: Scene) -> None:
         if scene.title:
             painter.setFont(self._hand_font)
             painter.setPen(COLORS["black"])
@@ -185,26 +195,7 @@ class ScenePainter:
                 scene.title,
             )
 
-        self._paint_grid_and_axes(painter, plot, mapper, scene)
-
-        wanted = highlight[0].casefold().strip() if highlight is not None else ""
-        target: QRectF | None = None
-        painter.save()
-        painter.setClipRect(plot.adjusted(-6, -6, 6, 6))
-        for item in scene.frame(t):
-            bounds = self._paint_item(painter, mapper, item)
-            if (
-                wanted
-                and target is None
-                and bounds is not None
-                and wanted in (item.label.casefold(), item.text.casefold())
-            ):
-                target = bounds
-        self._place_text(painter, plot)
-        painter.restore()
-        if highlight is not None and target is not None:
-            self._paint_highlight(painter, target, highlight[1], board)
-
+    def _paint_caption(self, painter: QPainter, board: QRectF, scene: Scene, t: float) -> None:
         caption = scene.caption_at(t)
         if caption is not None:
             text, alpha = caption
@@ -218,6 +209,154 @@ class ScenePainter:
                 text,
             )
             painter.restore()
+
+    def _paint_scene(
+        self, painter: QPainter, board: QRectF, scene: Scene, t: float, highlight: tuple[str, float] | None = None
+    ) -> None:
+        if scene.space is not None:
+            self._paint_space_scene(painter, board, scene, t, highlight)
+            return
+        plot = self._plot_rect(board, scene)
+        mapper = WorldMapper(scene.world, (plot.left(), plot.top(), plot.width(), plot.height()))
+        self._paint_title(painter, board, scene)
+        self._paint_grid_and_axes(painter, plot, mapper, scene)
+
+        wanted = highlight[0].casefold().strip() if highlight is not None else ""
+        target: QRectF | None = None
+        painter.save()
+        painter.setClipRect(plot.adjusted(-6, -6, 6, 6))
+        for item in scene.frame(t):
+            bounds = self._paint_item(painter, mapper, item)
+            if bounds is not None and item.label:
+                self.label_rects.setdefault(item.label.casefold().strip(), QRectF(bounds))
+            if (
+                wanted
+                and target is None
+                and bounds is not None
+                and wanted in (item.label.casefold(), item.text.casefold())
+            ):
+                target = bounds
+        self._place_text(painter, plot)
+        painter.restore()
+        if highlight is not None and target is not None:
+            self._paint_highlight(painter, target, highlight[1], board)
+        self._paint_caption(painter, board, scene, t)
+
+    def _space_rect(self, board: QRectF, scene: Scene) -> QRectF:
+        """Where the space box is fitted; with axes, tick numbers and names sit outside it, so it leaves room."""
+        top_margin = 44 if scene.title else 18
+        bottom_margin = 36 if scene.captions else 14
+        room = SPACE_AXES_ROOM if scene.space is not None and scene.space.axes else 0.0
+        return QRectF(
+            board.left() + SPACE_SIDE_MARGIN + room,
+            board.top() + top_margin + room / 2,
+            board.width() - 2 * (SPACE_SIDE_MARGIN + room),
+            board.height() - top_margin - bottom_margin - room,
+        )
+
+    def _paint_space_scene(
+        self, painter: QPainter, board: QRectF, scene: Scene, t: float, highlight: tuple[str, float] | None
+    ) -> None:
+        """A 3D scene: space.py flattens it into far-to-near marks; labels and text go on top, as in 2D."""
+        area = self._space_rect(board, scene)
+        self._paint_title(painter, board, scene)
+        frame = build_frame(scene.frame(t), scene.space, t, (area.left(), area.top(), area.width(), area.height()))
+        painter.save()
+        painter.setClipRect(area.adjusted(-6, -6, 6, 6))
+        painter.setPen(QPen(GRID_COLOR, 1))
+        for guide in frame.guides:
+            painter.drawLine(QPointF(*guide.points[0]), QPointF(*guide.points[1]))
+        for mark in frame.marks:
+            self._paint_mark(painter, mark)
+
+        wanted = highlight[0].casefold().strip() if highlight is not None else ""
+        target: QRectF | None = None
+        for placed in frame.placed:
+            item = placed.item
+            color = QColor(_color(item.color, item.alpha))
+            bounds = QRectF(QPointF(*placed.bounds[:2]), QPointF(*placed.bounds[2:])) if placed.bounds else None
+            if item.kind == "text" and placed.anchor is not None:
+                font = ui_font(int(max(9, min(40, item.values.get("size", 15)))), QFont.Weight.Medium)
+                width = QFontMetricsF(font).horizontalAdvance(item.text)
+                baseline = QPointF(placed.anchor[0] - width / 2, placed.anchor[1])  # centred on its point
+                self._pending_text.append((font, baseline, item.text, color))
+                bounds = QFontMetricsF(font).boundingRect(item.text).translated(baseline)
+            elif item.label and placed.anchor is not None:
+                anchor = QPointF(*placed.anchor)
+                if placed.centred_label:
+                    anchor.setX(anchor.x() - QFontMetricsF(self._label_font).horizontalAdvance(item.label) / 2)
+                self._pending_text.append((self._label_font, anchor, item.label, color))
+            if bounds is not None and item.label:
+                self.label_rects.setdefault(item.label.casefold().strip(), QRectF(bounds))
+            if (
+                wanted
+                and target is None
+                and bounds is not None
+                and wanted in (item.label.casefold(), item.text.casefold())
+            ):
+                target = bounds
+            if self.focus_point is None and item.kind in ("sphere", "point") and placed.centre is not None:
+                self.focus_point = QPointF(*placed.centre)
+        if self.focus_point is None:
+            first = next((placed for placed in frame.placed if placed.centre is not None), None)
+            self.focus_point = QPointF(*first.centre) if first is not None else None
+        self._place_text(painter, area)
+        painter.restore()
+        # Axis numbers and names sit outside the fitted box (in the room left for them), so they skip its clip.
+        painter.save()
+        painter.setClipRect(board)
+        for text in frame.texts:
+            font = self._tick_font if text.role == "tick" else self._label_font
+            metrics = QFontMetricsF(font)
+            painter.setFont(font)
+            painter.setPen(AXIS_COLOR)
+            x, y = text.position
+            painter.drawText(QPointF(x - metrics.horizontalAdvance(text.text) / 2, y + metrics.ascent() / 2), text.text)
+        painter.restore()
+        if highlight is not None and target is not None:
+            self._paint_highlight(painter, target, highlight[1], board)
+        self._paint_caption(painter, board, scene, t)
+
+    def _paint_mark(self, painter: QPainter, mark: Mark) -> None:
+        if mark.kind == "face":
+            fill = _lit(mark.color, mark.shade, mark.alpha, FACE_TINT)
+            painter.setBrush(fill)
+            if mark.edge == "outline":
+                painter.setPen(QPen(_lit(mark.color, EDGE_SHADE, mark.alpha * 0.8, 0.0), 1.2))
+            elif mark.edge == "grid":
+                painter.setPen(QPen(_lit(mark.color, mark.shade * EDGE_SHADE, mark.alpha * 0.6, FACE_TINT), 0.7))
+            else:  # a pen the colour of the fill hides the hairline seams between neighbouring facets
+                painter.setPen(QPen(fill, 0.8))
+            painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in mark.points]))
+        elif mark.kind == "line":
+            painter.setPen(
+                QPen(
+                    _color(mark.color, mark.alpha),
+                    mark.width,
+                    Qt.PenStyle.DashLine if mark.dashed else Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
+            painter.drawLine(QPointF(*mark.points[0]), QPointF(*mark.points[1]))
+        elif mark.kind == "ball":
+            centre = QPointF(*mark.points[0])
+            radius = max(1.0, mark.radius)
+            gradient = QRadialGradient(QPointF(centre.x() - 0.35 * radius, centre.y() - 0.4 * radius), radius * 1.35)
+            gradient.setColorAt(0.0, _lit(mark.color, 1.0, mark.alpha, 0.7))
+            gradient.setColorAt(0.5, _lit(mark.color, 1.0, mark.alpha, FACE_TINT * 0.5))
+            gradient.setColorAt(1.0, _lit(mark.color, 0.62, mark.alpha, 0.0))
+            painter.setBrush(gradient)
+            painter.setPen(QPen(_lit(mark.color, EDGE_SHADE, mark.alpha * 0.8, 0.0), 1.0))
+            painter.drawEllipse(centre, radius, radius)
+        elif mark.kind == "dot":
+            painter.setBrush(_color(mark.color, mark.alpha))
+            painter.setPen(QPen(QColor(255, 255, 255, int(230 * mark.alpha)), 1.6))
+            painter.drawEllipse(QPointF(*mark.points[0]), mark.radius, mark.radius)
+        elif mark.kind == "head":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(_color(mark.color, mark.alpha))
+            painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in mark.points]))
 
     def _paint_grid_and_axes(self, painter: QPainter, plot: QRectF, mapper: WorldMapper, scene: Scene) -> None:
         if not scene.axes:

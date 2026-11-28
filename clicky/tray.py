@@ -43,6 +43,7 @@ def draw_tray_icon(fill_color: QColor) -> QIcon:
 
 class ClickyTray(QObject):
     model_selected = Signal(str)
+    backend_selected = Signal(str)
     always_visible_toggled = Signal(bool)
     effort_selected = Signal(str)
     notepad_toggled = Signal(bool)
@@ -61,6 +62,8 @@ class ClickyTray(QObject):
         selected_effort: str = "medium",
         notepad_visible: bool = True,
         version_text: str = "",
+        backends: Mapping[str, str] | None = None,
+        selected_backend: str = "api",
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -81,15 +84,20 @@ class ClickyTray(QObject):
             self._menu.addAction(version_action)
         self._menu.addSeparator()
 
-        model_menu = self._menu.addMenu("Model")
-        model_group = QActionGroup(model_menu)
-        model_group.setExclusive(True)
-        for model_id, model_name in models.items():
-            model_action = QAction(model_name, model_menu, checkable=True)
-            model_action.setChecked(model_id == selected_model)
-            model_action.triggered.connect(self._make_model_handler(model_id))
-            model_group.addAction(model_action)
-            model_menu.addAction(model_action)
+        if backends:
+            pay_menu = self._menu.addMenu("Pay with")
+            backend_group = QActionGroup(pay_menu)
+            backend_group.setExclusive(True)
+            for backend_id, backend_name in backends.items():
+                backend_action = QAction(backend_name, pay_menu, checkable=True)
+                backend_action.setChecked(backend_id == selected_backend)
+                backend_action.triggered.connect(self._make_backend_handler(backend_id))
+                backend_group.addAction(backend_action)
+                pay_menu.addAction(backend_action)
+
+        self._model_menu = self._menu.addMenu("Model")
+        self._model_group: QActionGroup | None = None
+        self.set_models(models, selected_model)
 
         if effort_levels:
             thinking_menu = self._menu.addMenu("Thinking")
@@ -140,6 +148,27 @@ class ClickyTray(QObject):
     @property
     def pretty_hotkey(self) -> str:
         return " + ".join(part.strip().replace("_", " ").title() for part in self._hotkey_text.split("+"))
+
+    def set_models(self, models: Mapping[str, str], selected_model: str) -> None:
+        """Fill the Model submenu (it changes with the "Pay with" choice)."""
+        self._model_menu.clear()
+        if self._model_group is not None:
+            self._model_group.deleteLater()
+        self._model_group = QActionGroup(self._model_menu)
+        self._model_group.setExclusive(True)
+        for model_id, model_name in models.items():
+            model_action = QAction(model_name, self._model_menu, checkable=True)
+            model_action.setChecked(model_id == selected_model)
+            model_action.triggered.connect(self._make_model_handler(model_id))
+            self._model_group.addAction(model_action)
+            self._model_menu.addAction(model_action)
+
+    def _make_backend_handler(self, backend_id: str) -> Callable[[bool], None]:
+        def handle_backend_triggered(checked: bool) -> None:
+            if checked:
+                self.backend_selected.emit(backend_id)
+
+        return handle_backend_triggered
 
     def _make_model_handler(self, model_id: str) -> Callable[[bool], None]:
         def handle_model_triggered(checked: bool) -> None:

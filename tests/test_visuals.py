@@ -1,6 +1,16 @@
 import pytest
 
-from clicky.visuals import MAX_MARKS, MAX_NOTES, parse_visual_reply
+from clicky.visuals import (
+    MAX_CARDS,
+    MAX_LINKS,
+    MAX_MARKS,
+    MAX_MOTIONS,
+    MAX_NOTES,
+    MAX_RINGS,
+    MAX_STEPS,
+    heard_part,
+    parse_visual_reply,
+)
 
 
 def test_plain_text_has_no_events():
@@ -131,14 +141,21 @@ def test_scene_block_can_come_before_the_marker_and_json_brackets_are_fine():
     assert reply.events[0].kind == "animate" and reply.events[0].text == scene
 
 
-def test_marker_without_a_block_is_dropped_and_several_animations_play_in_order():
+def test_marker_without_a_block_is_pending_and_several_animations_play_in_order():
     reply = parse_visual_reply(
         f'one [ANIMATE:a] two [ANIMATE:missing] three [ANIMATE:b] <scene name="a">{SCENE_JSON}</scene>'
         f'<scene name="b">{SCENE_JSON}</scene>'
     )
-    assert [event.kind for event in reply.events] == ["animate", "animate"]
+    assert [event.kind for event in reply.events] == ["animate", "animate", "animate"]
+    assert [event.label for event in reply.events] == ["a", "missing", "b"]
+    assert [bool(event.text) for event in reply.events] == [True, False, True]
     assert reply.events[0].fraction < reply.events[1].fraction
     assert reply.spoken_text == "one two three"
+
+
+def test_marker_whose_scene_has_not_arrived_yet_is_a_pending_animation():
+    reply = parse_visual_reply("see [ANIMATE:roll] go")
+    assert [(e.kind, e.label, e.text) for e in reply.events] == [("animate", "roll", "")]
 
 
 def test_animations_beyond_the_limit_are_dropped():
@@ -154,7 +171,7 @@ def test_animations_beyond_the_limit_are_dropped():
 def test_unfinished_scene_block_is_never_spoken():
     reply = parse_visual_reply('look [ANIMATE:a] here. <scene name="a">{"objects": [{"type": ')
     assert reply.spoken_text == "look here."
-    assert reply.events == ()
+    assert [(e.kind, e.text) for e in reply.events] == [("animate", "")]  # still pending: the scene never finished
 
 
 def test_visible_text_hides_scene_blocks_while_streaming():
@@ -273,3 +290,104 @@ def test_heard_part_does_not_add_the_next_word_when_cut_between_words():
     from clicky.visuals import heard_part
 
     assert heard_part("alpha bravo charlie delta", 5.2 / 25) == "alpha"
+
+
+def test_step_tag_normalises_to_three_parts():
+    reply = parse_visual_reply(
+        "first [STEP:Mix dough|Knead until smooth|rectangle] then [STEP:Cut + roll||triangle] [STEP:Bake]"
+    )
+    steps = [e.text for e in reply.events if e.kind == "step"]
+    assert steps == ["Mix dough|Knead until smooth|rectangle", "Cut + roll||triangle", "Bake||"]
+
+
+def test_step_sketch_path_kept_and_long_path_dropped():
+    ok = parse_visual_reply("[STEP:Fold|in thirds|path:M 0 0 L 1 0 L 1 1 Z]").events[0].text
+    assert ok.endswith("|path:M 0 0 L 1 0 L 1 1 Z")
+    long_path = "path:M 0 0 " + "L 1 1 " * 80
+    assert parse_visual_reply(f"[STEP:Fold||{long_path}]").events[0].text == "Fold||"
+
+
+def test_link_tag_has_item_and_box():
+    event = parse_visual_reply("this [LINK:step 2:100,200,300,260] here").events[0]
+    assert (event.kind, event.text, event.box, event.screen_number) == ("link", "step 2", (100, 200, 300, 260), None)
+    assert parse_visual_reply("[LINK:Chill overnight:10,20,90,60:screen2]").events[0].screen_number == 2
+
+
+def test_bad_link_and_empty_ring_dropped():
+    assert parse_visual_reply("[LINK:step 2:1,2,3] [LINK::1,2,30,40] [RING:  ]").events == ()
+
+
+def test_card_and_wide_title():
+    events = parse_visual_reply("[TITLE:croissants|wide] a [CARD:worked example] b [CARD:more|wide]").events
+    assert [(e.kind, e.text, e.label) for e in events] == [
+        ("title", "croissants", "wide"),
+        ("card", "worked example", ""),
+        ("card", "more", "wide"),
+    ]
+
+
+def test_new_tag_limits():
+    text = " ".join(f"s [STEP:step {i}] [RING:step {i}] [LINK:step {i}:1,1,50,50] [CARD:c{i}]" for i in range(10))
+    kinds = [e.kind for e in parse_visual_reply(text).events]
+    assert kinds.count("step") == MAX_STEPS == 8
+    assert kinds.count("ring") == MAX_RINGS == 6
+    assert kinds.count("link") == MAX_LINKS == 4
+    assert kinds.count("card") == MAX_CARDS == 3
+
+
+def test_links_do_not_use_up_marks():
+    marks = " ".join(f"[CIRCLE:{i},1,{i + 40},40]" for i in range(MAX_MARKS))
+    reply = parse_visual_reply(marks + " [LINK:step 1:1,1,50,50]")
+    assert sum(e.kind == "link" for e in reply.events) == 1
+
+
+def test_heard_part_keeps_reached_new_tags():
+    text = "one [STEP:a] two [RING:a] three [LINK:a:1,1,40,40] four [CARD:b] five six seven eight"
+    assert "[CARD:b]" in heard_part(text, 0.75) and "[STEP:a]" in heard_part(text, 0.75)
+
+
+def test_step_sketch_accepts_words():
+    assert parse_visual_reply("[STEP:Grind beans||coffee beans]").events[0].text == "Grind beans||coffee beans"
+    assert parse_visual_reply("[STEP:Grind||Coffee Beans]").events[0].text == "Grind||"
+    assert (
+        parse_visual_reply("[STEP:Grind||a b c d e f g h i j k l m n o p q r s t u v w x y z]")
+        .events[0]
+        .text.endswith("||")
+    )
+
+
+@pytest.mark.parametrize(
+    "tag, body",
+    [
+        ("MERGE", '"ada"|"ben" => "ada, ben" | with: ", "'),
+        ("SPLIT", '"a,b" => "a"|"b" | at: ","'),
+        ("EXCHANGE", "app -> database: SELECT items | database -> app: 3 rows"),
+        ("CHANGE", "total = 1000 | total = 1050"),
+        ("COMPARE", "a = 3, b = 7"),
+    ],
+)
+def test_short_drawing_tags_become_motion_events(tag, body):
+    reply = parse_visual_reply(f"look [{tag}:  {body}  ] here")
+    assert reply.spoken_text == "look here"
+    (event,) = reply.events
+    assert (event.kind, event.label, event.text) == ("motion", tag.lower(), body)
+
+
+def test_motion_body_whitespace_is_normalised_and_empty_bodies_dropped():
+    reply = parse_visual_reply("a [CHANGE:n = 1 |\n   n = 2] b [MERGE:   ] c")
+    assert [(e.kind, e.text) for e in reply.events] == [("motion", "n = 1 | n = 2")]
+
+
+def test_motions_have_their_own_limit():
+    text = " ".join(f"s [COMPARE:a = {i}, b = 2]" for i in range(MAX_MOTIONS + 1))
+    text += " " + " ".join(f"[ANIMATE:x{i}]" for i in range(2))
+    kinds = [e.kind for e in parse_visual_reply(text).events]
+    assert kinds.count("motion") == MAX_MOTIONS == 6
+
+
+def test_motion_with_separators_inside_quotes_still_parses():
+    from clicky.motions import expand_motion
+
+    (event,) = parse_visual_reply('joins [MERGE:"a:b"|"c" => "a:bc"] them').events
+    assert (event.kind, event.label, event.text) == ("motion", "merge", '"a:b"|"c" => "a:bc"')
+    assert expand_motion(event.label, event.text).has_label('"a:b"')

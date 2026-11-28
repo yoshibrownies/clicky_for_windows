@@ -42,6 +42,9 @@ MAX_MOTION_BODY = 600
 # Any [UPPERCASE:...] tag. Known kinds become events; unknown ones are still stripped from speech.
 TAG_PATTERN = re.compile(r"\[([A-Z]{2,12}):([^\[\]]*)\]")
 TAG_START_PATTERN = re.compile(r"\[([A-Z]{2,12}):")
+# Guided-task tags (parsed by tasks.py, which re-exports this set; defined here so visuals needs no import of tasks).
+# They produce no visual events but are stripped from speech.
+TASK_TAG_NAMES = frozenset({"TASK", "PLAN", "CURRENT", "CHECK", "TASKDONE"})
 KNOWN_TAG_NAMES = frozenset(
     {
         "POINT",
@@ -55,6 +58,7 @@ KNOWN_TAG_NAMES = frozenset(
         "RING",
         *CARD_TEXT_TAGS,
         *MOTION_TAG_NAMES,
+        *TASK_TAG_NAMES,
     }
 )
 # Animation scenes are JSON (which needs square brackets), so they live in blocks rather than inline tags:

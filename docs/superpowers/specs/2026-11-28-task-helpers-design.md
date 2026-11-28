@@ -96,9 +96,10 @@ The lesson card is cleared on every reply (`clear_visuals` in `app.py`) and fade
 task. A separate small window does, and it is also the home for copy/open/read buttons, inside or outside a task.
 
 - Frameless, always on top, `Tool`, `WindowDoesNotAcceptFocus`, `WA_ShowWithoutActivating`, capture-excluded (like
-  `FollowUpChips`). Takes clicks, never focus. Dragged by its title bar. Docked by default at the top-right of the
-  screen the task started on, about 340 px wide; height fits content up to ~70% of the screen, then the action area
-  scrolls with the wheel *(call)*.
+  `FollowUpChips`). Takes clicks, never focus. Dragged by its title bar. Docked by default at the **bottom-right** of
+  the screen the task started on (above the taskbar, growing upward), so the lesson card keeps its usual top-right
+  spot; about 340 px wide; height fits content up to ~70% of the screen, then the action area scrolls with the wheel
+  *(call; moved from top-right while planning, because the card's dodge only knows top-right and top-left)*.
 - **The lesson card keeps out of the panel's way** *(call, from the builder check)*: while the panel is visible its
   geometry is a keep-out rect for every lesson card, using the same dodge the card already uses for screen marks
   (`LessonCard.avoid` / `_dodge_marks`). It is held separately from mark rects, so marks clearing
@@ -197,6 +198,9 @@ All are stripped from speech like every other tag. Limits are per reply and must
   `id_ecdsa*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.ppk`), password stores (`*.kdbx`), `.git-credentials`, browser
   profile stores (`Login Data`, `Cookies`, `Web Data`), Windows credential folders. Binary files (NUL in the first
   8 KB) are described by size only.
+- **Encoding** *(call, added while planning)*: decode UTF-8 (with or without BOM), UTF-16 with a BOM (what
+  Windows PowerShell 5.1's `>` writes), else cp1252 with replacement. A UTF-8 BOM or UTF-16 on a `.json`/`.toml`
+  file is reported as a check line ("starts with a byte-order mark / is UTF-16; some apps can't read that").
 - **Text files**: up to 64 KB read; files over that send the first 300 lines, or for `.log` / `.txt` logs the last
   200 lines *(call)*. Line numbers prefixed so the model can say "line 12".
 - **Masking** before anything leaves *(call, narrowed after the builder check so paths survive)*:

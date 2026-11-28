@@ -9,8 +9,10 @@ import json
 import os
 import posixpath
 import re
+import time
 import tomllib
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from clicky.file_reader import decode_text
@@ -44,8 +46,11 @@ SKIPPED_DIRS = frozenset(
 )
 
 _KEPT_DOT_DIRS = frozenset({".github", ".vscode"})
-_MAX_WALKED_FILES = 20_000  # the walk itself stops here, so a drive-sized folder still answers quickly
-_MAX_SOURCE_BYTES = 200 * 1024
+_MAX_WALKED_FILES = 20_000  # the walk itself stops at these limits, so a drive-sized folder still answers quickly
+_MAX_WALKED_DIRS = 5_000
+_MAX_WALK_DEPTH = 8
+_WALK_SECONDS = 3.0
+_MAX_SCANNED_BYTES = 64 * 1024  # of a source file, for the import scan
 _MAX_MANIFEST_BYTES = 256 * 1024
 _MAX_MANIFESTS = 30
 _README_LINES = 60
@@ -54,7 +59,7 @@ _JS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts")
 _SECTION_CHARS = {"tree": 9000, "manifests": 6000, "readme": 3000, "imports": 6000}
 _CUT_LINE = "… (map cut to fit)"
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-_JS_IMPORT = re.compile(r"""(?:\bfrom|\bimport|\brequire\s*\()\s*\(?\s*['"](\.[^'"\r\n]{0,200})['"]""")
+_JS_IMPORT = re.compile(r"""(?:\bfrom|\bimport|\brequire\s{0,20}\()\s{0,20}\(?\s{0,20}['"](\.[^'"\r\n]{0,200})['"]""")
 
 
 class _Walk:
@@ -65,6 +70,7 @@ class _Walk:
         self.files: dict[str, list[str]] = {}  # relative dir -> sorted file names
         self.file_count = 0
         self.stopped_early = False
+        self.unvisited_folders = 0
 
 
 def _is_link(entry: os.DirEntry) -> bool:
@@ -81,11 +87,25 @@ def _keeps_dir(name: str) -> bool:
     return not (lowered.startswith(".") and lowered not in _KEPT_DOT_DIRS)
 
 
-def _walk(root: Path) -> _Walk:
+def _walk(
+    root: Path,
+    *,
+    max_files: int = _MAX_WALKED_FILES,
+    max_dirs: int = _MAX_WALKED_DIRS,
+    max_depth: int = _MAX_WALK_DEPTH,
+    seconds: float = _WALK_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> _Walk:
+    """Walk breadth-bounded: one cap, the depth limit or the deadline ends the walk, and the rest is counted unseen."""
     walk = _Walk()
-    stack = [""]
+    deadline = clock() + seconds
+    stack = [("", 0)]
     while stack:
-        relative = stack.pop()
+        if walk.file_count >= max_files or len(walk.dirs) >= max_dirs or clock() > deadline:
+            walk.stopped_early = True
+            walk.unvisited_folders += len(stack)
+            break
+        relative, depth = stack.pop()
         try:
             with os.scandir(root / relative if relative else root) as entries:
                 listing = sorted(entries, key=lambda item: item.name.lower())
@@ -93,6 +113,7 @@ def _walk(root: Path) -> _Walk:
             continue
         sub_dirs: list[str] = []
         file_names: list[str] = []
+        file_cap_hit = False
         for entry in listing:
             if _is_link(entry):
                 continue
@@ -104,14 +125,18 @@ def _walk(root: Path) -> _Walk:
             if is_dir and _keeps_dir(entry.name):
                 sub_dirs.append(entry.name)
             elif is_file:
-                if walk.file_count >= _MAX_WALKED_FILES:
-                    walk.stopped_early = True
+                if walk.file_count >= max_files:
+                    file_cap_hit = True
                     continue
                 file_names.append(entry.name)
                 walk.file_count += 1
         walk.dirs[relative] = sub_dirs
         walk.files[relative] = file_names
-        stack.extend(reversed([f"{relative}/{name}" if relative else name for name in sub_dirs]))
+        if file_cap_hit or depth >= max_depth:
+            walk.stopped_early = True
+            walk.unvisited_folders += len(sub_dirs)
+            continue
+        stack.extend(reversed([(f"{relative}/{name}" if relative else name, depth + 1) for name in sub_dirs]))
     return walk
 
 
@@ -141,9 +166,11 @@ def _tree_lines(walk: _Walk, root_name: str) -> list[str]:
         file_names = walk.files.get(relative, [])
         entries = [(name, True) for name in sub_dirs] + [(name, False) for name in file_names]
         for name, is_dir in entries[:MAX_DIR_ENTRIES]:
-            lines.append(f"{indent}  {name}{'/' if is_dir else ''}")
+            child = f"{relative}/{name}" if relative else name
+            unseen = " (not looked at)" if is_dir and child not in walk.files else ""
+            lines.append(f"{indent}  {name}{'/' if is_dir else ''}{unseen}")
             if is_dir and depth + 1 < MAX_TREE_DEPTH:
-                visit(f"{relative}/{name}" if relative else name, depth + 1)
+                visit(child, depth + 1)
         rest = entries[MAX_DIR_ENTRIES:]
         if rest:
             folders = sum(1 for _, is_dir in rest if is_dir)
@@ -376,7 +403,7 @@ def _import_links(root: Path, paths: list[str]) -> tuple[list[str], int]:
     for relative in python_files + js_files:
         if parsed >= MAX_PARSED_FILES:
             break
-        text = _read_text(root / relative, _MAX_SOURCE_BYTES)
+        text = _read_text(root / relative, _MAX_SCANNED_BYTES)
         if text is None:
             continue
         parsed += 1
@@ -426,7 +453,7 @@ def build_project_map(folder: Path) -> tuple[str, str]:
 
     sections = [("tree", ["tree:", *_tree_lines(walk, folder.name or str(folder))])]
     if walk.stopped_early:
-        sections[0][1].append(f"(only the first {_MAX_WALKED_FILES:,} files were counted)")
+        sections[0][1].append(f"… walk stopped early: {walk.unvisited_folders} folders not looked at")
     if manifests:
         sections.append(("manifests", ["manifests:", *manifests]))
     readme = _readme_lines(folder, walk)

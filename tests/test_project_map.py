@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from clicky.file_reader import read_for_model
-from clicky.project_map import MAP_BUDGET_CHARS, build_project_map
+from clicky.project_map import MAP_BUDGET_CHARS, _walk, build_project_map
 
 
 def make_tree(root: Path, files: dict[str, str]) -> None:
@@ -150,3 +150,38 @@ def test_junction_is_not_followed(tmp_path):
 def test_empty_folder(tmp_path):
     text, summary = build_project_map(tmp_path)
     assert "0 files" in summary and text
+
+
+def test_deep_tree_finishes_fast_and_says_it_stopped(tmp_path):
+    deepest = tmp_path.joinpath(*[f"d{i}" for i in range(40)])
+    deepest.mkdir(parents=True)
+    (deepest / "leaf.py").write_text("")
+    started = time.monotonic()
+    text, _ = build_project_map(tmp_path)
+    assert time.monotonic() - started < 5
+    assert "walk stopped early: 1 folders not looked at" in text and "leaf.py" not in text
+
+
+def test_wide_tree_of_empty_folders_finishes_fast_and_says_it_stopped(tmp_path):
+    for index in range(6000):
+        (tmp_path / f"e{index:05d}").mkdir()
+    started = time.monotonic()
+    text, _ = build_project_map(tmp_path)
+    assert time.monotonic() - started < 5
+    assert "walk stopped early" in text and "not looked at" in text
+
+
+def test_walk_stops_at_the_deadline(tmp_path):
+    for index in range(5):
+        (tmp_path / f"f{index}").mkdir()
+    ticks = iter(range(0, 1000, 10))
+    walk = _walk(tmp_path, seconds=15, clock=lambda: next(ticks))
+    assert walk.stopped_early and walk.unvisited_folders >= 1
+
+
+def test_whitespace_padded_file_is_parsed_quickly(tmp_path):
+    padded = "import" + " " * 200_000 + "x\n"
+    make_tree(tmp_path, {"a.js": padded, "b.js": "", "c.js": "import './b'\n" + padded})
+    started = time.monotonic()
+    text, _ = build_project_map(tmp_path)
+    assert time.monotonic() - started < 1 and "c.js -> b.js" in text

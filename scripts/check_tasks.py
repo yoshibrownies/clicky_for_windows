@@ -71,15 +71,16 @@ SSH_TASK_NOTE = TaskState(
 @dataclass(frozen=True)
 class Question:
     key: str
-    kind: str  # "task" | "quick" | "offcomputer" | "sketch" | "done"
+    kind: str  # "task" | "vague" | "quick" | "offcomputer" | "sketch" | "done"
     transcript: str
     context: str = ""
 
 
 QUESTIONS = (
     Question("task_ssh", "task", "help me set up an ssh key so i can push to github from my laptop"),
-    Question("task_editor", "task", "help me turn on dark mode in my code editor and make the font bigger"),
-    Question("task_winget", "task", "help me install a command line tool with winget and check it works"),
+    Question("task_editor", "task", "help me turn on dark mode in vs code and make the font bigger"),
+    Question("task_winget", "task", "help me install ripgrep with winget and check it works"),
+    Question("vague_editor", "vague", "help me turn on dark mode in my code editor and make the font bigger"),
     Question("quick_screenshot", "quick", "how do i take a screenshot?"),
     Question("offcomputer_pancakes", "offcomputer", "how do i make pancakes?"),
     Question(
@@ -255,6 +256,11 @@ def evaluate(results: list[Result]) -> list[tuple[str, bool | None, list[str]]]:
             "task starts only there (not quick, off-computer, sketch, done)",
             lambda q: q.kind not in ("task",),
             lambda m: not m["task_started"],
+        ),
+        check(
+            "vague task question without a screenshot: asks one short question, no task tags",
+            lambda q: q.kind == "vague",
+            lambda m: not m["task_started"] and not m["current"] and "?" in m["spoken_text"] and m["sentences"] <= 3,
         ),
         check("plan is 2-8 steps on task starts", task_questions, lambda m: 2 <= m["plan_length"] <= 8),
         check("one step per task turn: no [STEP]", task_turns, lambda m: m["steps"] == 0),

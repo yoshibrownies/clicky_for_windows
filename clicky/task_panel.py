@@ -37,9 +37,10 @@ from clicky.actions import (
     Action,
     OpenTarget,
     expand_user_path,
+    looks_like_network_path,
     resolve_open_target,
+    safe_local_path,
 )
-from clicky.file_reader import is_network_path
 from clicky.fonts import mono_font, ui_font
 from clicky.handwriting import wrap_text
 from clicky.overlay import exclude_window_from_capture
@@ -142,16 +143,16 @@ def _default_choose_folder() -> str | None:
 
 
 def read_target_state(target: str) -> str:
-    """ "choose" for `?`, "network" for UNC paths (never touched), else "found" or "missing"."""
+    """ "choose" for `?`; "network" (UNC, `\\??\\`, device paths) or "unsafe" (relative, drive-relative) decided on
+    the text and never touched; else "found" or "missing" for a drive-absolute path."""
     text = target.strip()
     if text == CHOOSE_TARGET:
         return "choose"
-    if is_network_path(text.strip("\"'")):
-        return "network"
+    path = safe_local_path(text)  # before any disk access: a tag alone must never reach a network share
+    if path is None:
+        network = looks_like_network_path(text) or looks_like_network_path(expand_user_path(text))
+        return "network" if network else "unsafe"
     try:
-        path = expand_user_path(text)
-        if is_network_path(path):
-            return "network"
         return "found" if path.exists() else "missing"
     except (OSError, ValueError):
         return "missing"
@@ -247,6 +248,7 @@ class TaskPanel(QWidget):
         """Show this task (None: the task ended). A finished task shows all ticked, then hides on its own."""
         previous = self._task
         self._task = state
+        self._pressed = None  # a press made on the old buttons must not fire one of the new ones
         if state is None:
             if not self._actions:
                 self._hide_all()
@@ -264,6 +266,7 @@ class TaskPanel(QWidget):
         actions = tuple(actions)
         if not actions:
             return
+        self._pressed = None  # a press on an old row must not fire whatever row now sits at that index
         self._actions = actions
         self._copied_index = None
         self._flash_timer.stop()
@@ -512,6 +515,7 @@ class TaskPanel(QWidget):
     # ----- layout: a list of texts, shapes and buttons in widget coordinates -----
 
     def _relayout(self) -> None:
+        self._pressed = None  # buttons are rebuilt: a press only counts on the button it started on
         self._texts, self._shapes, self._buttons = [], [], []
         left = SHADOW + PADDING_X
         width = PANEL_WIDTH - 2 * PADDING_X
@@ -617,6 +621,7 @@ class TaskPanel(QWidget):
         notes += {
             "missing": [("not found", GREY_COLOR)],
             "network": [("a network path: Clicky won't read it", GREY_COLOR)],
+            "unsafe": [("not a full path (C:\\...): Clicky won't read it", GREY_COLOR)],
         }.get(state, [])
         return f"read · {name}", Qt.TextElideMode.ElideMiddle, notes
 

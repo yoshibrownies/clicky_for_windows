@@ -13,7 +13,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from clicky.actions import expand_user_path
+from clicky.actions import expand_user_path, looks_like_network_path, safe_local_path
 from clicky.masking import mask_secrets
 
 MAX_READ_BYTES = 64 * 1024
@@ -136,8 +136,9 @@ def _is_absolute_windows_path(value: str) -> bool:
 
 
 def is_network_path(path: str | Path) -> bool:
-    """UNC (`\\\\server\\share`) and `//server/share` paths: touching one makes Windows authenticate over SMB."""
-    return str(path).replace("/", "\\").startswith("\\\\")
+    """UNC, `//server`, NT-namespace (`\\??\\`) and device paths (see `actions.looks_like_network_path`). Only picks
+    the wording of a refusal: whether a path may be touched at all is `actions.safe_local_path`."""
+    return looks_like_network_path(path)
 
 
 def _walk_strings(node: object, key: str = ""):
@@ -182,9 +183,12 @@ def _check_values(parsed: object) -> list[str]:
                 else f'command "{stripped}": not on PATH for Clicky'
             )
         else:
-            expanded = expand_user_path(stripped)
-            if is_network_path(expanded) or is_network_path(stripped):
-                lines.append(f'path "{stripped}": network path, not checked')
+            expanded = safe_local_path(stripped)  # on the text alone, before any disk access
+            if expanded is None:
+                network = is_network_path(stripped) or is_network_path(expand_user_path(stripped))
+                lines.append(
+                    f'path "{stripped}": ' + ("network path" if network else "not a full path") + ", not checked"
+                )
                 continue
             try:
                 exists = expanded.exists()
@@ -370,12 +374,20 @@ def read_for_model(path_text: str) -> FileReport:
     try:
         if not path_text.strip():
             return FileReport(text="No file path was given.", summary="no path", found=False)
-        path = expand_user_path(path_text)
-        if is_network_path(path) or is_network_path(path_text.strip().strip("\"'")):
+        written = expand_user_path(path_text)  # text only
+        path = safe_local_path(path_text)  # decided on the text, before any disk access
+        if path is None:
+            if is_network_path(written) or is_network_path(path_text):
+                return FileReport(
+                    text=f"File: {written}\nNetwork paths aren't read (touching one can send Windows credentials to "
+                    "that server); nothing was sent.",
+                    summary="refused (network path)",
+                    found=True,
+                )
             return FileReport(
-                text=f"File: {path}\nNetwork paths aren't read (touching one can send Windows credentials to that "
-                "server); nothing was sent.",
-                summary="refused (network path)",
+                text=f"File: {path_text.strip()}\nClicky only reads full paths that start with a drive letter "
+                "(like C:\\folder\\file.json); nothing was read.",
+                summary="refused (not a full path)",
                 found=True,
             )
         reason = _refusal_reason(path)

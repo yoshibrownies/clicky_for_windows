@@ -31,6 +31,7 @@ CHOOSE_TARGET = "?"
 _ATTRIBUTE_PATTERN = re.compile(r'(\w+)\s*=\s*"([^"]*)"')
 _SCHEME_PATTERN = re.compile(r"[A-Za-z]{2,}:")
 _SETTINGS_PAGE_PATTERN = re.compile(r"[a-z0-9-]*")
+_DRIVE_ABSOLUTE_PATTERN = re.compile(r"[A-Za-z]:[\\/]")
 _LOCAL_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1"})
 _OPENABLE_DOTFILES = frozenset(
     {
@@ -89,9 +90,34 @@ class OpenTarget:
 
 
 def expand_user_path(text: str) -> Path:
-    """A path as the model writes it: %VARS% and ~ expanded, surrounding quotes stripped."""
+    """A path as the model writes it: %VARS% and ~ expanded, surrounding quotes stripped. Text only, no disk access."""
     cleaned = text.strip().strip("\"'").strip()
     return Path(os.path.expanduser(os.path.expandvars(cleaned)))
+
+
+def looks_like_network_path(text: str | Path) -> bool:
+    """UNC (`\\\\server\\share`, `//server/share`), NT-namespace (`\\??\\...`) and device (`\\\\?\\...`, `\\\\.\\...`)
+    paths. Touching a UNC one, also when reached through `\\??\\UNC\\` or `\\\\?\\UNC\\`, makes Windows authenticate to
+    that server over SMB. Text only."""
+    normalized = str(text).strip().strip("\"'").strip().replace("/", "\\")
+    return normalized.startswith(("\\\\", "\\??\\"))
+
+
+def safe_local_path(text: str | Path) -> Path | None:
+    """The path, if after %VAR% / ~ expansion it is drive-absolute (`C:\\...` or `C:/...`); None for anything else:
+    UNC, NT-namespace and device paths, relative and drive-relative (`C:x`) paths. Decided on the text alone, so
+    call it BEFORE any filesystem call on a path the model wrote."""
+    raw = str(text).strip().strip("\"'").strip()
+    if not raw or any(ord(character) < 32 for character in raw) or looks_like_network_path(raw):
+        return None
+    expanded = os.path.expanduser(os.path.expandvars(raw))
+    if not _DRIVE_ABSOLUTE_PATTERN.match(expanded) or looks_like_network_path(expanded):
+        return None
+    return Path(expanded)
+
+
+def is_safe_local_path(text: str | Path) -> bool:
+    return safe_local_path(text) is not None
 
 
 def _copy_action(match: re.Match) -> Action | None:
@@ -192,12 +218,12 @@ def resolve_open_target(target: str) -> OpenTarget:
 
 
 def _resolve_local(text: str) -> OpenTarget:
-    if text.startswith(("\\\\", "//")):
-        return _refuse("network paths aren't opened")
-    path = expand_user_path(text)
+    path = safe_local_path(text)  # decided on the text: nothing below runs for UNC, \??\ or relative paths
+    if path is None:
+        if looks_like_network_path(text) or looks_like_network_path(expand_user_path(text)):
+            return _refuse("network paths aren't opened")
+        return _refuse("only full paths that start with a drive letter are opened")
     expanded = str(path)
-    if expanded.startswith(("\\\\", "//")):
-        return _refuse("network paths aren't opened")
     try:
         if path.is_dir():
             return OpenTarget(True, expanded, expanded, is_local=True)

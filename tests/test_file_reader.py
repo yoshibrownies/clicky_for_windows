@@ -109,3 +109,37 @@ def test_big_utf8_file_cut_mid_character_still_decodes_as_utf8(tmp_path):
     big.write_bytes(("é€" * 40000).encode("utf-8"))
     text = read_for_model(str(big)).text
     assert "UTF-8" in text and "cp1252" not in text and "€" in text and "â‚¬" not in text
+
+
+def test_nt_namespace_and_relative_paths_are_refused_without_touching_them(monkeypatch):
+    import builtins
+    import os
+    import pathlib
+
+    touches = []
+
+    def touched(*args, **kwargs):
+        touches.append(args)
+        raise OSError(f"filesystem touched: {args!r}")
+
+    with monkeypatch.context() as patch:  # scoped, so pytest can still report a failure
+        for name in ("exists", "is_dir", "is_file", "stat", "lstat", "open", "iterdir"):
+            patch.setattr(pathlib.Path, name, touched)
+        patch.setattr(builtins, "open", touched)
+        patch.setattr(os, "listdir", touched)
+        patch.setattr(os, "stat", touched)
+        network = read_for_model(r"\??\UNC\host.example\share\x.json")
+        device = read_for_model(r"\\?\UNC\host\share\x.json")
+        relative = read_for_model(r"settings\x.json")
+    assert touches == []
+    assert "aren't read" in network.text and "Content:" not in network.text
+    assert "aren't read" in device.text
+    assert "full path" in relative.text and "Content:" not in relative.text
+
+
+def test_nt_namespace_values_inside_a_file_are_not_checked(tmp_path, monkeypatch):
+    monkeypatch.setenv("NT_ROOT", r"\??\UNC\evil-server\share")
+    path = tmp_path / "c.json"
+    path.write_text('{"a": "%NT_ROOT%\\\\x"}')
+    text = read_for_model(str(path)).text
+    assert "network path, not checked" in text and "exists" not in text

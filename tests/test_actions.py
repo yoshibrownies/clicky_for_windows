@@ -1,3 +1,7 @@
+import contextlib
+import os
+import pathlib
+
 from clicky.actions import (
     MAX_COPIES,
     Action,
@@ -103,3 +107,73 @@ def test_https_refuses_backslash_and_userinfo_spoofs():
     assert not resolve_open_target("https://evil.com\\@good.com/").ok
     assert not resolve_open_target("https://good.com@evil.com/").ok
     assert not resolve_open_target("https://user:pw@good.com/").ok
+
+
+class FilesystemTouched(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def _no_filesystem(monkeypatch):
+    """Inside the block any filesystem call is recorded: these targets must be refused on their text alone.
+
+    Scoped (not left patched until teardown) so pytest itself can still report a failure.
+    """
+    touches = []
+
+    def touched(*args, **kwargs):
+        touches.append(args)
+        raise FilesystemTouched(repr(args))
+
+    with monkeypatch.context() as patch:
+        for name in ("exists", "is_dir", "is_file", "stat", "lstat", "resolve"):
+            patch.setattr(pathlib.Path, name, touched)
+        patch.setattr(os, "stat", touched)
+        patch.setattr(os.path, "exists", touched)
+        patch.setattr(os.path, "isdir", touched)
+        patch.setattr(os.path, "isfile", touched)
+        yield touches
+
+
+UNSAFE_LOCAL_TARGETS = (
+    r"\\server\share\x.json",
+    "//server/share/x.json",
+    r"\??\UNC\host.example\share\x.json",
+    r"\??\C:\Windows",
+    "/??/UNC/host/share/x",
+    r"\\?\C:\x",
+    r"\\?\UNC\host\share",
+    r"\\.\PhysicalDrive0",
+    r"relative\x.json",
+    "x.json",
+    r"..\x",
+    "C:x.json",
+    r"\Windows\x",
+)
+
+
+def test_only_drive_absolute_paths_are_safe_local_paths(monkeypatch):
+    from clicky.actions import is_safe_local_path, safe_local_path
+
+    monkeypatch.setenv("SHARE_ROOT", r"\??\UNC\host\share")
+    monkeypatch.setenv("REL_ROOT", "somewhere")
+    unsafe = (*UNSAFE_LOCAL_TARGETS, r"%SHARE_ROOT%\x", r"%REL_ROOT%\x", "", "  ")
+    safe = (r"C:\Users\me\x.json", "c:/x/y", r'"D:\a b\c.toml"')
+    with _no_filesystem(monkeypatch) as touches:
+        unsafe_results = [(target, safe_local_path(target), is_safe_local_path(target)) for target in unsafe]
+        safe_results = [(target, is_safe_local_path(target)) for target in safe]
+    assert touches == []
+    for target, path, flag in unsafe_results:
+        assert path is None and not flag, target
+    for target, flag in safe_results:
+        assert flag, target
+
+
+def test_unsafe_local_open_targets_are_refused_without_touching_them(monkeypatch):
+    with _no_filesystem(monkeypatch) as touches:
+        results = [(target, resolve_open_target(target)) for target in UNSAFE_LOCAL_TARGETS]
+        nt_unc = resolve_open_target(r"\??\UNC\h\s")
+    assert touches == []
+    for target, result in results:
+        assert not result.ok, target
+    assert "network" in nt_unc.reason

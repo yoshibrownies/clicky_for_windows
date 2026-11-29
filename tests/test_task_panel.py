@@ -255,7 +255,61 @@ def test_dragging_the_title_bar_moves_the_panel():
     assert panel.pos() != start
 
 
-def test_every_row_kind_paints(tmp_path):
+def test_nt_namespace_targets_are_never_touched_by_a_tag(monkeypatch):
+    import pathlib
+
+    touches = []
+
+    def touched(*args, **kwargs):
+        touches.append(args)
+        raise OSError(f"filesystem touched: {args!r}")
+
+    reads, opened = [], []
+    panel = TaskPanel(open_url=lambda url: opened.append(url) or True)
+    panel.read_requested.connect(reads.append)
+    actions = parse_actions(r"[READ:\??\UNC\h\s\x] [READ:notes\x.json] [OPEN:x|\??\UNC\h\s]")
+    with monkeypatch.context() as patch:  # scoped, so pytest can still report a failure
+        for name in ("exists", "is_dir", "is_file", "stat", "lstat"):
+            patch.setattr(pathlib.Path, name, touched)
+        panel.set_actions(actions)
+        for index in range(3):
+            panel.press_action(index)
+    assert touches == []
+    assert [action.kind for action in panel.actions()] == ["read", "read", "open"]
+    for index in (0, 1):  # network / not a full path: only Choose..., no Read
+        assert panel.button_rect(("action", index)) is None and panel.button_rect(("choose", index)) is not None
+    assert not panel.button_enabled(("action", 2))
+    assert reads == [] and opened == []
+
+
+def test_a_new_reply_between_press_and_release_fires_nothing():
+    copied = []
+    panel = TaskPanel(copy_text=copied.append)
+    panel.set_actions((Action("copy", "a", "first", "paste"),))
+    point = panel.button_rect(("action", 0)).center().toPoint()
+    QTest.mousePress(panel, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+    panel.set_actions((Action("copy", "b", "never pressed for", "paste"),))
+    QTest.mouseRelease(panel, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+    QTest.mousePress(panel, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+    panel.set_task(TaskState("g", ("a", "b"), 0))
+    QTest.mouseRelease(panel, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+    assert copied == []
+
+
+def test_capture_exclusion_on_first_show(monkeypatch):
+    from clicky import task_panel
+
+    calls = []
+    monkeypatch.setattr(task_panel, "exclude_window_from_capture", lambda win_id: calls.append(win_id) or True)
+    panel = TaskPanel()
+    panel.set_task(TaskState("g", ("a", "b"), 0))
+    assert calls == [int(panel.winId())]
+    panel.press_close()
+    panel.set_task(TaskState("g", ("a", "b"), 0))
+    assert len(calls) == 1  # applied once
+
+
+def test_every_row_kind_paints(tmp_path, caplog):
     panel = TaskPanel()
     panel.set_task(TaskState("set up the thing", ("open settings", "find it", "turn it on", "restart"), 1, "a tick"))
     panel.set_actions(
@@ -268,5 +322,7 @@ def test_every_row_kind_paints(tmp_path):
             Action("read", "?", "?"),
         )
     )
-    image = panel.grab().toImage()
+    with caplog.at_level("ERROR", logger="clicky.task_panel"):
+        image = panel.grab().toImage()
     assert not image.isNull() and image.width() > 300
+    assert "Painting the task panel failed" not in caplog.text

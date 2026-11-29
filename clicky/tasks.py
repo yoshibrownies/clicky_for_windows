@@ -93,19 +93,22 @@ def parse_task_reply(text: str) -> TaskUpdate:
 
 
 def apply_task_update(state: TaskState | None, update: TaskUpdate) -> TaskState | None:
-    """Fold one reply's task tags into the running task. Tags with no task to belong to are ignored."""
+    """Fold one reply's task tags into the running task. Tags with no task to belong to are ignored, and so are tags
+    after [TASKDONE]: only a new task ([TASK] with a [PLAN]) replaces a finished one."""
     if update.goal and update.plan:
         index = 0 if update.current is None else update.current - 1
         index = max(0, min(index, len(update.plan) - 1))
         new = TaskState(update.goal, update.plan, index, update.check or "")
     elif state is None:
         return None
+    elif state.finished:
+        return state  # unchanged, so a stray [CURRENT]/[CHECK]/[PLAN] doesn't bring the "done" panel back
     else:
         steps = update.plan or state.steps
         index = state.current
         if update.current is not None:
             index = max(0, min(update.current - 1, len(steps) - 1))
-        elif update.plan is not None and not state.finished:
+        elif update.plan is not None:
             index = min(index, len(steps) - 1)
         kept_check = state.check if index == state.current else ""
         check = kept_check if update.check is None else update.check

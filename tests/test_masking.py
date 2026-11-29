@@ -88,3 +88,28 @@ def test_url_credentials_password_is_hidden():
     masked, count = mask_secrets("clone https://bob:hunter2@example.com/repo.git now")
     assert "hunter2" not in masked
     assert "https://bob:" in masked and "@example.com/repo.git" in masked and count == 1
+
+
+def test_secret_flag_in_a_json_array_hides_the_next_item():
+    value = "hun" + "ter" + "22"
+    for text in (
+        '"args": ["--password", "' + value + '"]',
+        "args = ['-token', '" + value + "', '--verbose']",
+        '["--api-key","' + value + '"]',
+    ):
+        masked, count = mask_secrets(text)
+        assert value not in masked and count == 1, text
+    kept = '"args": ["--port", "8080", "--name", "my-server"]'
+    assert mask_secrets(kept) == (kept, 0)
+
+
+def test_key_chords_stay_visible_but_secrets_under_key_do_not():
+    for chord in ("ctrl+shift+p", "f5", "ctrl+k ctrl+c", "alt+enter", "escape", "shift+alt+down", "ctrl+`", "cmd+s"):
+        text = '{"key": "' + chord + '", "command": "workbench.action.x"}'
+        assert mask_secrets(text) == (text, 0), chord
+    assert mask_secrets("key = ctrl+alt+t") == ("key = ctrl+alt+t", 0)
+    for secret in ("a9" + "Zr" * 6, "hunterpass", "s3cr3t-v4lue"):
+        masked, count = mask_secrets('{"key": "' + secret + '"}')
+        assert secret not in masked and count == 1, secret
+    masked, count = mask_secrets('{"apikey": "ctrl+shift+p"}')
+    assert "ctrl+shift+p" not in masked and count == 1

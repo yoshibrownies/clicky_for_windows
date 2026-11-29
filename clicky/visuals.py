@@ -75,7 +75,7 @@ UNFINISHED_COPY_BLOCK_PATTERN = re.compile(r"<copy\b.*$", re.DOTALL | re.IGNOREC
 PARTIAL_SCENE_OPENING_AT_END_PATTERN = re.compile(
     r"<(?:s(?:c(?:e(?:n(?:e)?)?)?)?|c(?:o(?:p(?:y)?)?)?)?$", re.IGNORECASE
 )
-FIRST_BLOCK_PATTERN = re.compile(r"<(?:scene|copy)", re.IGNORECASE)
+FIRST_BLOCK_PATTERN = re.compile(r"<(?:scene|copy)\b", re.IGNORECASE)
 # The start of a tag still being streamed at the very end: "[", "[NO", "[NOTE".
 PARTIAL_TAG_START_AT_END_PATTERN = re.compile(r"\[[A-Z]*$")
 

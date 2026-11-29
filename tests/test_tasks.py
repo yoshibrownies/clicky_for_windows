@@ -94,3 +94,16 @@ def test_task_tags_never_reach_speech():
 
     reply = parse_visual_reply("click here. [TASK:g] [PLAN:a; b] [CURRENT:1] [CHECK:x] [TASKDONE:y]")
     assert reply.spoken_text == "click here." and reply.events == ()
+
+
+def test_tags_after_taskdone_leave_the_finished_task_alone():
+    done = apply_task_update(TaskState("g", ("a", "b"), 1), TaskUpdate(done="all set"))
+    for update in (
+        TaskUpdate(current=1),
+        TaskUpdate(check="the window is open"),
+        TaskUpdate(plan=("a", "b", "c")),
+        TaskUpdate(plan=("a", "b"), current=1, check="x"),
+        TaskUpdate(done="again"),
+    ):
+        assert apply_task_update(done, update) is done, update
+    assert apply_task_update(done, TaskUpdate(goal="new", plan=("x", "y"))) == TaskState("new", ("x", "y"), 0)

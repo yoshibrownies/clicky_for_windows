@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from clicky.visuals import COPY_BLOCK_PATTERN, find_tags
+from clicky.visuals import COPY_BLOCK_PATTERN, UNFINISHED_COPY_BLOCK_PATTERN, find_tags
 
 MAX_COPIES = 3
 MAX_OPENS = 3
@@ -33,6 +33,28 @@ _SCHEME_PATTERN = re.compile(r"[A-Za-z]{2,}:")
 _SETTINGS_PAGE_PATTERN = re.compile(r"[a-z0-9-]*")
 _DRIVE_ABSOLUTE_PATTERN = re.compile(r"[A-Za-z]:[\\/]")
 _LOCAL_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1"})
+# The only %VARIABLES% a model-written path may use: common folders. Any other %X% stays as written (and so is
+# refused as not a full path), so a path can never carry another variable's value (a token, say) to the model.
+PATH_VARIABLES = frozenset(
+    {
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "TEMP",
+        "TMP",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "ONEDRIVE",
+        "PUBLIC",
+        "ALLUSERSPROFILE",
+    }
+)
+_PERCENT_VARIABLE_PATTERN = re.compile(r"%([^%\\/]+)%")
 _OPENABLE_DOTFILES = frozenset(
     {
         ".gitignore",
@@ -89,10 +111,24 @@ class OpenTarget:
     reason: str = ""  # why it was refused
 
 
+def expand_path_variables(text: str) -> str:
+    """Expand %VAR% only for `PATH_VARIABLES` (any case), and ~. Other %X%, $X and ${X} stay as written: unlike
+    `os.path.expandvars`, this never puts an arbitrary environment variable's value into a path."""
+
+    def expand(match: re.Match) -> str:
+        name = match.group(1).upper()
+        if name not in PATH_VARIABLES:
+            return match.group(0)
+        return os.environ.get(name, match.group(0))
+
+    return os.path.expanduser(_PERCENT_VARIABLE_PATTERN.sub(expand, text))
+
+
 def expand_user_path(text: str) -> Path:
-    """A path as the model writes it: %VARS% and ~ expanded, surrounding quotes stripped. Text only, no disk access."""
+    """A path as the model writes it: common-folder %VARS% and ~ expanded (`expand_path_variables`), surrounding
+    quotes stripped. Text only, no disk access."""
     cleaned = text.strip().strip("\"'").strip()
-    return Path(os.path.expanduser(os.path.expandvars(cleaned)))
+    return Path(expand_path_variables(cleaned))
 
 
 def looks_like_network_path(text: str | Path) -> bool:
@@ -104,14 +140,23 @@ def looks_like_network_path(text: str | Path) -> bool:
 
 
 def safe_local_path(text: str | Path) -> Path | None:
-    """The path, if after %VAR% / ~ expansion it is drive-absolute (`C:\\...` or `C:/...`); None for anything else:
-    UNC, NT-namespace and device paths, relative and drive-relative (`C:x`) paths. Decided on the text alone, so
+    """The path, if after common-folder %VAR% / ~ expansion it is drive-absolute (`C:\\...` or `C:/...`); None for
+    anything else: UNC, NT-namespace and device paths, relative and drive-relative (`C:x`) paths, a %VAR% left
+    unexpanded (not a common folder, or not set), any ":" after the drive's (an NTFS stream like `file::$DATA`
+    reads a file under another name), and names Windows turns into a device (`nul`). Decided on the text alone, so
     call it BEFORE any filesystem call on a path the model wrote."""
     raw = str(text).strip().strip("\"'").strip()
     if not raw or any(ord(character) < 32 for character in raw) or looks_like_network_path(raw):
         return None
-    expanded = os.path.expanduser(os.path.expandvars(raw))
-    if not _DRIVE_ABSOLUTE_PATTERN.match(expanded) or looks_like_network_path(expanded):
+    expanded = expand_path_variables(raw)
+    if (
+        not _DRIVE_ABSOLUTE_PATTERN.match(expanded)
+        or looks_like_network_path(expanded)
+        or ":" in expanded[2:]
+        or _PERCENT_VARIABLE_PATTERN.search(expanded)
+        # What Windows really opens (GetFullPathName, text only): `C:\x\nul ` becomes the device path `\\.\nul`.
+        or looks_like_network_path(os.path.abspath(expanded))
+    ):
         return None
     return Path(expanded)
 
@@ -161,8 +206,13 @@ def parse_actions(full_text: str) -> tuple[Action, ...]:
         action = _copy_action(match)
         if action is not None:
             found.append((match.start(), action))
-    # Blank the copy blocks (same length) so a tag written inside text to copy is never taken as an action.
-    tag_text = COPY_BLOCK_PATTERN.sub(lambda match: " " * len(match.group(0)), full_text)
+
+    # Blank the copy blocks (same length), and a half-streamed one at the end, so a tag written inside text to copy
+    # is never taken as an action.
+    def blank(match: re.Match) -> str:
+        return " " * len(match.group(0))
+
+    tag_text = UNFINISHED_COPY_BLOCK_PATTERN.sub(blank, COPY_BLOCK_PATTERN.sub(blank, full_text))
     for tag in find_tags(tag_text):
         if not tag.closed:
             continue

@@ -33,8 +33,10 @@ _REFUSED_SUFFIXES = {
     ".kdbx": "password store",
 }
 _BROWSER_STORE_NAMES = {"login data", "cookies", "web data"}
+_CREDENTIAL_FILE_NAMES = {".netrc", "_netrc", ".pgpass"}
 _CREDENTIAL_FOLDERS = (("microsoft", "credentials"), ("microsoft", "protect"), ("microsoft", "vault"))
 _ENCODING_LABELS = {"utf-8": "UTF-8", "utf-8-sig": "UTF-8 with BOM", "utf-16": "UTF-16", "cp1252": "cp1252"}
+JSONC_VALID_LINE = "File is valid JSON with comments (JSONC)."
 _PATH_NOTE = "Clicky's PATH may differ from other apps' PATH, so 'not on PATH' here is a hint, not proof."
 
 
@@ -57,18 +59,33 @@ def decode_text(raw: bytes) -> tuple[str, str]:
         return raw.decode("cp1252", errors="replace"), "cp1252"
 
 
+def _windows_name(part: str) -> str:
+    """A path component the way Windows opens it: trailing dots and spaces dropped, any case."""
+    return part.rstrip(". ").lower()
+
+
+def normalized_path(path: Path) -> Path:
+    """The path Windows will actually open: ".." resolved and trailing dots/spaces dropped (GetFullPathName). Text
+    only, no disk access; `path` must already be drive-absolute (`actions.safe_local_path`)."""
+    return Path(os.path.abspath(path))
+
+
 def _refusal_reason(path: Path) -> str | None:
-    name = path.name.lower()
+    """Why this file is never read, or None. Checked on the normalised path, component names as Windows reads them,
+    so `key.ppk.`, `key.ppk ` and `Microsoft\\x\\..\\Credentials` can't slip past."""
+    parts = [_windows_name(part) for part in normalized_path(path).parts]
+    name = parts[-1] if parts else ""
     if name.startswith(_PRIVATE_KEY_PREFIXES):
         return "private key"
     if name == ".git-credentials":
         return "stored git credentials"
+    if name in _CREDENTIAL_FILE_NAMES:
+        return "stored passwords"
     if name in _BROWSER_STORE_NAMES:
         return "browser profile data"
-    reason = _REFUSED_SUFFIXES.get(path.suffix.lower())
+    reason = _REFUSED_SUFFIXES.get(os.path.splitext(name)[1])
     if reason:
         return reason
-    parts = [part.lower() for part in path.parts]
     for folder in _CREDENTIAL_FOLDERS:
         for index in range(len(parts) - len(folder) + 1):
             if tuple(parts[index : index + len(folder)]) == folder:
@@ -225,14 +242,20 @@ def check_structured(path: Path, text: str, encoding: str) -> list[str]:
             parsed, ok = json.loads(text), True
             lines.append("JSON is valid.")
         except json.JSONDecodeError as error:
-            lines.append(f"JSON error at line {error.lineno}, column {error.colno}: {error.msg}")
-            lines.append(_source_line(text, error.lineno))
-            if _has_comments(text):
-                lines.append(
-                    "The file has comments (// or /* */): fine for apps that accept comments, not valid strict JSON."
-                )
+            has_comments = _has_comments(text)
+            if has_comments:
                 with contextlib.suppress(json.JSONDecodeError):
                     parsed, ok = json.loads(_strip_comments(text)), True
+            if ok:  # only the comments stop a strict parse (a VS Code-style settings file)
+                lines.append(JSONC_VALID_LINE)
+            else:
+                lines.append(f"JSON error at line {error.lineno}, column {error.colno}: {error.msg}")
+                lines.append(_source_line(text, error.lineno))
+            if has_comments:
+                lines.append(
+                    "The file has comments (// or /* */): fine for apps that accept comments, not valid strict JSON "
+                    "(apps that don't accept comments will reject it)."
+                )
     if ok:
         lines.extend(_check_values(parsed))
     return [line for line in lines if line]
@@ -359,6 +382,8 @@ def _read_file(path: Path) -> FileReport:
     status = ""
     if any(line.startswith(("JSON is valid", "TOML is valid")) for line in checks):
         status = "valid"
+    elif JSONC_VALID_LINE in checks:
+        status = "valid (with comments)"
     elif any("error at line" in line for line in checks):
         status = "invalid"
     summary_bits = [kind, f"{len(all_lines)} lines" if not truncated else f"{size:,} bytes"]
@@ -370,7 +395,17 @@ def _read_file(path: Path) -> FileReport:
 
 
 def read_for_model(path_text: str) -> FileReport:
-    """The report to send the model for a file. Never raises."""
+    """The report to send the model for a file, masked as a whole (headers, paths and listings too). Never raises."""
+    report = _unmasked_report(path_text)
+    try:
+        text, _ = mask_secrets(report.text)
+        summary, _ = mask_secrets(report.summary)
+    except Exception:  # never raise into the worker thread, and never send unmasked text
+        return FileReport(text="Couldn't read that file.", summary="read error", found=False)
+    return FileReport(text=text, summary=summary, found=report.found)
+
+
+def _unmasked_report(path_text: str) -> FileReport:
     try:
         if not path_text.strip():
             return FileReport(text="No file path was given.", summary="no path", found=False)
@@ -386,10 +421,11 @@ def read_for_model(path_text: str) -> FileReport:
                 )
             return FileReport(
                 text=f"File: {path_text.strip()}\nClicky only reads full paths that start with a drive letter "
-                "(like C:\\folder\\file.json); nothing was read.",
+                "(like C:\\folder\\file.json; only common folder variables such as %APPDATA% work); nothing was read.",
                 summary="refused (not a full path)",
                 found=True,
             )
+        path = normalized_path(path)  # what Windows opens: refusals and the read itself use the same path
         reason = _refusal_reason(path)
         if reason:
             return FileReport(

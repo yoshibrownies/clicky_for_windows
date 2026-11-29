@@ -86,19 +86,17 @@ def test_big_text_file_sends_first_lines(tmp_path):
 
 
 def test_unc_targets_are_refused_without_touching_them(monkeypatch):
-    monkeypatch.setenv("SHARE_ROOT", "\\\\evil-server\\share")
-    for target in ("\\\\evil-server\\share\\a.json", "//evil-server/share/a.json", "%SHARE_ROOT%\\a.json"):
+    monkeypatch.setenv("ONEDRIVE", "\\\\evil-server\\share")  # a common folder variable that points at a share
+    for target in ("\\\\evil-server\\share\\a.json", "//evil-server/share/a.json", "%ONEDRIVE%\\a.json"):
         report = read_for_model(target)
         assert "aren't read" in report.text and report.found and "Content:" not in report.text, target
 
 
 def test_unc_values_inside_a_file_are_not_checked(tmp_path, monkeypatch):
-    monkeypatch.setenv("SHARE_ROOT", "\\\\evil-server\\share")
+    monkeypatch.setenv("ONEDRIVE", "\\\\evil-server\\share")
     path = tmp_path / "c.json"
-    # JSON-escaped: the parsed values are \\evil-server\share\x, //evil-server/share/x and %SHARE_ROOT%\x
-    path.write_text(
-        '{"a": "\\\\\\\\evil-server\\\\share\\\\x", "b": "//evil-server/share/x", "c": "%SHARE_ROOT%\\\\x"}'
-    )
+    # JSON-escaped: the parsed values are \\evil-server\share\x, //evil-server/share/x and %ONEDRIVE%\x
+    path.write_text('{"a": "\\\\\\\\evil-server\\\\share\\\\x", "b": "//evil-server/share/x", "c": "%ONEDRIVE%\\\\x"}')
     text = read_for_model(str(path)).text
     assert text.count("network path, not checked") == 3 and "not found" not in text
 
@@ -138,8 +136,94 @@ def test_nt_namespace_and_relative_paths_are_refused_without_touching_them(monke
 
 
 def test_nt_namespace_values_inside_a_file_are_not_checked(tmp_path, monkeypatch):
-    monkeypatch.setenv("NT_ROOT", r"\??\UNC\evil-server\share")
+    monkeypatch.setenv("PUBLIC", r"\??\UNC\evil-server\share")
     path = tmp_path / "c.json"
-    path.write_text('{"a": "%NT_ROOT%\\\\x"}')
+    path.write_text('{"a": "%PUBLIC%\\\\x"}')
     text = read_for_model(str(path)).text
     assert "network path, not checked" in text and "exists" not in text
+
+
+def _stand_in_value() -> str:
+    """A made-up variable value (built at runtime) that must never reach the model."""
+    return "Zq" + "7x" * 8
+
+
+def test_unlisted_variables_never_reach_the_report(tmp_path, monkeypatch):
+    secret = _stand_in_value()
+    monkeypatch.setenv("CLICKY_STAND_IN", secret)
+    inside = tmp_path / "c.json"
+    inside.write_text('{"a": "C:\\\\%CLICKY_STAND_IN%\\\\x"}')
+    for target in (
+        r"C:\%CLICKY_STAND_IN%\settings.json",
+        r"%CLICKY_STAND_IN%\settings.json",
+        r"C:\$CLICKY_STAND_IN\settings.json",
+        str(inside),
+    ):
+        report = read_for_model(target)
+        assert secret not in report.text and secret not in report.summary, target
+    assert "full path" in read_for_model(r"C:\%CLICKY_STAND_IN%\settings.json").text
+
+
+def test_common_folder_variables_still_expand(tmp_path, monkeypatch):
+    roaming = tmp_path / "Roaming Data"
+    (roaming / "my app").mkdir(parents=True)
+    (roaming / "my app" / "config.json").write_text('{"a": 1}')
+    monkeypatch.setenv("APPDATA", str(roaming))
+    for target in (r"%APPDATA%\my app\config.json", "%appdata%/my app/config.json"):
+        report = read_for_model(target)
+        assert "JSON is valid" in report.text and str(roaming) in report.text, target
+
+
+def test_every_report_line_is_masked(tmp_path):
+    token_name = "ghp" + "_" + "x1" * 18
+    folder = tmp_path / token_name
+    folder.mkdir()
+    (folder / "a.py").write_text("")
+    (folder / "c.json").write_text("{}")
+    for target in (folder, folder / "c.json", folder / "missing.json", folder / "id_rsa"):
+        report = read_for_model(str(target))
+        assert token_name not in report.text and token_name not in report.summary, target
+
+
+def test_refusals_survive_windows_path_forms(tmp_path):
+    key = tmp_path / "dummy.ppk"
+    key.write_text("KEY MATERIAL")
+    (tmp_path / "sub").mkdir()
+    for target in (
+        str(key) + ".",
+        str(key) + " ",
+        str(key) + ". .",
+        str(key) + "::$DATA",
+        str(tmp_path / "sub" / ".." / "dummy.ppk"),
+        str(tmp_path / "nowhere" / ".." / "dummy.ppk."),
+    ):
+        report = read_for_model(target)
+        assert "MATERIAL" not in report.text and "Content:" not in report.text, target
+        assert report.summary.startswith("refused"), target
+
+    store = tmp_path / "Microsoft" / "Credentials"
+    store.mkdir(parents=True)
+    (store / "blob.txt").write_text("CRED MATERIAL")
+    for target in (
+        str(tmp_path / "Microsoft" / "other" / ".." / "Credentials" / "blob.txt"),
+        str(tmp_path / "Microsoft." / "Credentials " / "blob.txt"),
+    ):
+        report = read_for_model(target)
+        assert "MATERIAL" not in report.text and "credential store" in report.text, target
+
+
+def test_netrc_and_pgpass_are_refused(tmp_path):
+    for name in (".netrc", "_netrc", ".pgpass", ".NETRC"):
+        path = tmp_path / name
+        path.write_text("machine x login y password z-MATERIAL")
+        report = read_for_model(str(path))
+        assert "MATERIAL" not in report.text and "won't read" in report.text, name
+
+
+def test_jsonc_with_comments_is_reported_valid(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{\n  // editor font\n  "editor.fontSize": 14,\n  /* theme */ "workbench.colorTheme": "Dark"\n}')
+    report = read_for_model(str(path))
+    assert "valid JSON with comments (JSONC)" in report.text and "JSON error" not in report.text
+    assert "not valid strict JSON" in report.text
+    assert "valid (with comments)" in report.summary and "invalid" not in report.summary

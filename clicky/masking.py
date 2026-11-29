@@ -1,7 +1,8 @@
 """Hide secret-looking values before text leaves the machine. Pure Python, no Qt.
 
-Three rules, in order: values of keys/variables/flags whose name has a secret-ish whole word, well-known token
-shapes anywhere, and long unbroken mixed letter+digit runs (never touching paths, URLs or dotted names).
+Three rules, in order: values of keys/variables/flags whose name has a secret-ish whole word (a flag also as
+`"--password", "value"` in an argument list; a key chord like "ctrl+shift+p" under "key" stays visible), well-known
+token shapes anywhere, and long unbroken mixed letter+digit runs (never touching paths, URLs or dotted names).
 """
 
 import re
@@ -43,6 +44,21 @@ _JSON_TOKEN = re.compile(r"""(?:(?:Bearer|Basic|Token)[ \t]+)?[^\s,;{}\[\]"']+""
 _COMMAND_LINE_FLAG = re.compile(
     r"(?P<flag>(?<![\w-])--?[A-Za-z][\w.\-]{0,79})[ \t]+(?P<value>" + _QUOTED + r"|[^\s\-][^\s]*)"
 )
+# The same in a JSON/TOML argument list: `"--password", "value"` (a quoted flag, a comma, the quoted value).
+_ARRAY_FLAG = re.compile(
+    r"""(?P<flag>(?<![\w-])(?P<quote>["'])--?[A-Za-z][\w.\-]{0,79}(?P=quote))(?P<sep>[ \t]*,[ \t]*)"""
+    r"""(?P<value>""" + _QUOTED + r")"
+)
+# A keyboard shortcut, as keybinding files write it under "key": "ctrl+shift+p", "f5", "ctrl+k ctrl+c". A bare word
+# only counts when it is a key's own name, so a letters-only secret under "key" is still hidden.
+_KEY_MODIFIER = r"(?:ctrl|control|shift|alt|option|opt|cmd|command|win|meta|super)"
+_KEY_NAME = (
+    r"(?:escape|esc|enter|return|tab|space|backspace|delete|del|insert|ins|home|end|pageup|pagedown|pgup|pgdn"
+    r"|up|down|left|right|capslock|numlock|scrolllock|pause|pausebreak|break|printscreen|prtsc|contextmenu|menu"
+    r"|plus|minus|f[0-9]{1,2}|numpad_?[a-z0-9]+|oem_[a-z0-9]+|\[[A-Za-z0-9]+\]|[^\s\"'])"
+)
+_KEY_PRESS = rf"(?:{_KEY_MODIFIER}\+)*{_KEY_NAME}"
+_KEY_CHORD = re.compile(rf"{_KEY_PRESS}(?: {_KEY_PRESS}){{0,3}}", re.IGNORECASE)
 _URL_CREDENTIALS = re.compile(
     r"(?P<head>(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]{0,20}://[^\s:/@]{1,200}:)(?P<password>[^\s/@]{1,200})(?=@)"
 )
@@ -98,6 +114,12 @@ def _already_hidden(value: str) -> bool:
     return _HIDDEN_PREFIX in value
 
 
+def _is_key_chord(name: str, value: str) -> bool:
+    """A shortcut under a key named exactly "key" (keybindings.json): shown, so the model can read keybindings."""
+    unquoted = value[1:-1] if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'" else value
+    return name.strip("\"'").lower() == "key" and _KEY_CHORD.fullmatch(unquoted) is not None
+
+
 def mask_secrets(text: str, *, env_file: bool = False) -> tuple[str, int]:
     """Returns (masked text, number of values hidden)."""
     count = 0
@@ -136,7 +158,7 @@ def mask_secrets(text: str, *, env_file: bool = False) -> tuple[str, int]:
         if name[0] in "\"'" and value[0] not in "\"'":
             token = _JSON_TOKEN.match(value)
             value = token.group(0) if token else ""
-        if not value or not _is_secret_name(name) or _already_hidden(value):
+        if not value or not _is_secret_name(name) or _already_hidden(value) or _is_key_chord(name, value):
             scan_from = match.end("sep")
             continue
         count += 1
@@ -156,6 +178,16 @@ def mask_secrets(text: str, *, env_file: bool = False) -> tuple[str, int]:
         return match.group("flag") + " " + _hide_value(value)
 
     text = _COMMAND_LINE_FLAG.sub(hide_flag, text)
+
+    def hide_array_flag(match: re.Match) -> str:
+        nonlocal count
+        value = match.group("value")
+        if not _is_secret_name(match.group("flag")) or _already_hidden(value):
+            return match.group(0)
+        count += 1
+        return match.group("flag") + match.group("sep") + _hide_value(value)
+
+    text = _ARRAY_FLAG.sub(hide_array_flag, text)
 
     def hide_url_password(match: re.Match) -> str:
         nonlocal count

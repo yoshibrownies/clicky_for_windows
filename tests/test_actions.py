@@ -155,9 +155,9 @@ UNSAFE_LOCAL_TARGETS = (
 def test_only_drive_absolute_paths_are_safe_local_paths(monkeypatch):
     from clicky.actions import is_safe_local_path, safe_local_path
 
-    monkeypatch.setenv("SHARE_ROOT", r"\??\UNC\host\share")
-    monkeypatch.setenv("REL_ROOT", "somewhere")
-    unsafe = (*UNSAFE_LOCAL_TARGETS, r"%SHARE_ROOT%\x", r"%REL_ROOT%\x", "", "  ")
+    monkeypatch.setenv("PUBLIC", r"\??\UNC\host\share")  # common folder variables pointing somewhere unsafe
+    monkeypatch.setenv("ONEDRIVE", "somewhere")
+    unsafe = (*UNSAFE_LOCAL_TARGETS, r"%PUBLIC%\x", r"%ONEDRIVE%\x", r"C:\%NOT_A_FOLDER_VARIABLE%\x", "", "  ")
     safe = (r"C:\Users\me\x.json", "c:/x/y", r'"D:\a b\c.toml"')
     with _no_filesystem(monkeypatch) as touches:
         unsafe_results = [(target, safe_local_path(target), is_safe_local_path(target)) for target in unsafe]
@@ -177,3 +177,72 @@ def test_unsafe_local_open_targets_are_refused_without_touching_them(monkeypatch
     for target, result in results:
         assert not result.ok, target
     assert "network" in nt_unc.reason
+
+
+def _stand_in_value() -> str:
+    """A made-up variable value (built at runtime) that must never reach the model or an open target."""
+    return "Zq" + "7x" * 8
+
+
+def test_only_common_folder_variables_are_expanded(tmp_path, monkeypatch):
+    from clicky.actions import expand_user_path, safe_local_path
+
+    secret = _stand_in_value()
+    monkeypatch.setenv("CLICKY_STAND_IN", secret)
+    for target in (
+        r"C:\%CLICKY_STAND_IN%\settings.json",
+        r"%CLICKY_STAND_IN%\settings.json",
+        r"C:\%clicky_stand_in%\x",
+        r"C:\$CLICKY_STAND_IN\x",
+        r"C:\${CLICKY_STAND_IN}\x",
+    ):
+        path = safe_local_path(target)
+        assert path is None or secret not in str(path), target
+        assert secret not in str(expand_user_path(target)), target
+        result = resolve_open_target(target)
+        assert secret not in result.url + result.display + result.reason, target
+    assert safe_local_path(r"C:\%CLICKY_STAND_IN%\settings.json") is None
+
+    roaming = tmp_path / "Roaming Data"
+    (roaming / "my app").mkdir(parents=True)
+    (roaming / "my app" / "config.json").write_text("{}")
+    monkeypatch.setenv("APPDATA", str(roaming))
+    assert safe_local_path(r"%appdata%\my app\config.json") == roaming / "my app" / "config.json"
+    assert safe_local_path("%APPDATA%/my app/config.json") == roaming / "my app" / "config.json"
+    assert resolve_open_target(r'"%AppData%\my app\config.json"').ok
+
+
+def test_alternate_data_streams_are_not_local_paths(tmp_path):
+    from clicky.actions import safe_local_path
+
+    notes = tmp_path / "notes.txt"
+    notes.write_text("x")
+    for target in (str(notes) + "::$DATA", str(notes) + ":hidden", str(notes) + ":hidden:$DATA"):
+        assert safe_local_path(target) is None, target
+        assert not resolve_open_target(target).ok, target
+
+
+def test_names_windows_turns_into_devices_are_not_local_paths(monkeypatch):
+    from clicky.actions import safe_local_path
+
+    # GetFullPathName maps NUL in any folder (also with trailing dots/spaces) to the device path `\\.\nul`.
+    targets = (r"C:\x\nul", r"C:\x\nul ", r"C:\x\NUL. .")
+    with _no_filesystem(monkeypatch) as touches:
+        results = [(target, safe_local_path(target), resolve_open_target(target)) for target in targets]
+    assert touches == []
+    for target, path, open_target in results:
+        assert path is None and not open_target.ok, target
+
+
+def test_tags_inside_an_unfinished_copy_block_are_not_buttons():
+    text = 'run this <copy label="x" how="run">echo [OPEN:https://example.com] [READ:C:\\x\\y.json] and'
+    assert parse_actions(text) == ()
+
+
+def test_copy_like_prose_does_not_end_the_spoken_part():
+    from clicky.visuals import first_block_start
+
+    assert first_block_start("see the <copyright> notice") == -1
+    text = 'the <copyright> line. <copy label="x">y</copy>'
+    assert first_block_start(text) == text.index("<copy label")
+    assert first_block_start("a <scenery> b") == -1

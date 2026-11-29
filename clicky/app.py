@@ -35,6 +35,7 @@ from clicky.screens import capture_all_screens
 from clicky.services import WorkerServices
 from clicky.status_pill import StatusPill
 from clicky.system_voice import SystemVoice, VoiceOutput
+from clicky.task_panel import TaskPanel
 from clicky.tray import ClickyTray
 from clicky.version import read_build_info
 from clicky.visual_director import VisualDirector
@@ -122,11 +123,12 @@ def mask_worker_url(worker_url: str) -> str:
     return f"{parsed_url.scheme}://{first_label[:4]}…(hidden)"
 
 
-def build_clear_controls(director, annotation_layer, cards, chips, overlay):
+def build_clear_controls(director, annotation_layer, cards, chips, overlay, panel=None):
     """(clear_all, something_visible) for the Esc key and the tray's Clear screen item.
 
     Clearing removes every mark, every lesson card, the follow-up chips and the speech bubble at once. The tray's
-    Clear screen leaves speech playing; Esc also stops it (see build_escape_handler).
+    Clear screen leaves speech playing; Esc also stops it (see build_escape_handler). The task panel's checklist is
+    never cleared (only its loose copy/open buttons are): Esc and Clear screen never end a task.
     """
 
     def clear_all() -> None:
@@ -137,9 +139,18 @@ def build_clear_controls(director, annotation_layer, cards, chips, overlay):
         chips.hide_options()
         overlay.dismiss_bubble()
         overlay.release_guide()  # the pen is gone, so the buddy goes back to the mouse
+        if panel is not None:
+            panel.clear_loose()
 
     def something_visible() -> bool:
-        return bool(annotation_layer.visible_windows() or cards.is_visible() or chips.isVisible() or overlay.has_bubble)
+        panel_loose_showing = panel is not None and panel.isVisible() and not panel.has_task()
+        return bool(
+            annotation_layer.visible_windows()
+            or cards.is_visible()
+            or chips.isVisible()
+            or overlay.has_bubble
+            or panel_loose_showing
+        )
 
     return clear_all, something_visible
 
@@ -278,6 +289,7 @@ def main() -> int:
     cards = CardStack()
     chips = FollowUpChips()
     pill = StatusPill()
+    panel = TaskPanel()
 
     def play_animation(scene_text: str) -> None:
         scene = parse_scene(scene_text)
@@ -406,6 +418,15 @@ def main() -> int:
     controller.state_changed.connect(on_state_for_pen_and_chips)
     chips.chosen.connect(controller.ask_typed)
 
+    # The task panel: checklist and copy/open/read buttons. Lesson cards keep out of its area.
+    controller.task_changed.connect(panel.set_task)
+    controller.actions_ready.connect(panel.set_actions)
+    panel.step_command.connect(controller.handle_step_command)
+    panel.read_requested.connect(controller.read_and_ask)
+    panel.task_closed.connect(controller.end_task)
+    panel.area_changed.connect(cards.set_keep_out)
+    panel.appeared.connect(overlay.raise_)
+
     def prepare_cli_for_current_settings(*_: object) -> None:
         runner.submit(services.prepare_cli(controller.model, controller.effort))
 
@@ -425,7 +446,9 @@ def main() -> int:
     tray.notepad_toggled.connect(cards.set_enabled)
     tray.notepad_toggled.connect(lambda enabled: None if enabled else overlay.release_guide())
     tray.always_visible_toggled.connect(overlay.set_always_visible)
-    clear_all, something_visible = build_clear_controls(visual_director, annotation_layer, cards, chips, overlay)
+    clear_all, something_visible = build_clear_controls(
+        visual_director, annotation_layer, cards, chips, overlay, panel=panel
+    )
     tray.clear_requested.connect(clear_all)
     escape_bridge = KeyTapBridge()
 
@@ -453,6 +476,7 @@ def main() -> int:
         annotation_layer.close_all()
         cards.close()
         chips.close()
+        panel.close()
         pill.close()
         tray.hide()
         lock_file.unlock()

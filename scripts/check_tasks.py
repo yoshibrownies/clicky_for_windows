@@ -1,38 +1,46 @@
-"""Dev tool: ask the live model seven questions and report how well it follows the guided-task rules.
+"""Dev tool: ask the live model nine questions and report how well it follows the guided-task rules.
 
     python scripts/check_tasks.py --save some\\folder [--env path\\to\\env-file] [--screenshot screen.png]
+    python scripts/check_tasks.py --replay some\\folder      (re-analyse saved replies, no model call)
+    python scripts/check_tasks.py --self-test                (check the detection regexes, no model call)
 
-Uses the app's own request builders, system prompt and WorkerServices.stream_reply. Three "help me do X on my
-computer" questions (a task should start), a quick practical question and an off-computer how-to (no task), a "sketch
-how this project is built" turn carrying a hand-written project map, and a "done" turn on a task note whose check can't
-be confirmed without a screenshot. Prints per-answer metrics and PASS/FAIL per expectation. Costs API credit. Never
-prints the Worker URL.
+Uses the app's own request builders, system prompt and WorkerServices.stream_reply. Each question carries the shape
+its answer should have: "task" (two longer jobs: a guided task should start), "short" (a one-to-three step job: a
+normal answer, exact text in copy blocks, no task tags), "clarify" (a vague job without a screenshot: one short
+question, no task tags), "normal" (a quick practical question and an off-computer how-to), "sketch" (a "sketch
+how this project is built" turn carrying a hand-written project map: draws, names only modules from the map) and
+"done" (a "done" turn on a task note whose check can't be confirmed without a screenshot). Prints per-answer
+metrics and PASS/FAIL per expectation. Live runs cost API credit; --replay and --self-test don't. Never prints the
+Worker URL.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from dotenv import load_dotenv
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # so `clicky` imports when run as a script
 
-from clicky.actions import parse_actions
-from clicky.claude_client import TextDelta, build_chat_request_body
-from clicky.config import is_openai_model, load_settings
-from clicky.dns_fallback import install_dns_fallback
-from clicky.openai_client import build_openai_chat_request_body
-from clicky.prompts import COMPANION_SYSTEM_PROMPT
-from clicky.services import WorkerServices
-from clicky.tasks import TaskState, parse_task_reply, task_context_text
-from clicky.visuals import COPY_BLOCK_PATTERN, extract_scene_blocks, first_block_start, parse_visual_reply
+from check_drawing import SECRET_HOSTS, default_env_file, describe_error  # noqa: E402
+from dotenv import load_dotenv  # noqa: E402
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from clicky.actions import parse_actions  # noqa: E402
+from clicky.claude_client import TextDelta, build_chat_request_body  # noqa: E402
+from clicky.config import is_openai_model, load_settings  # noqa: E402
+from clicky.dns_fallback import install_dns_fallback  # noqa: E402
+from clicky.openai_client import build_openai_chat_request_body  # noqa: E402
+from clicky.prompts import COMPANION_SYSTEM_PROMPT  # noqa: E402
+from clicky.services import WorkerServices  # noqa: E402
+from clicky.tasks import TaskState, parse_task_reply, task_context_text  # noqa: E402
+from clicky.visuals import COPY_BLOCK_PATTERN, extract_scene_blocks, first_block_start, parse_visual_reply  # noqa: E402
 
 FAKE_PROJECT_MAP = (
     "folder C:\\Users\\me\\code\\demo: project map\n"
@@ -94,24 +102,49 @@ QUESTIONS = (
 )
 TASK_KINDS = {"task", "done"}  # turns on which one-step, CHECK and no-FOLLOWUP rules apply
 NO_TASK_KINDS = {"short", "clarify", "normal", "sketch", "done"}  # a new task must not start here
+# Names under which earlier saved runs stored these replies (so --replay can re-read them).
+REPLAY_ALIASES = {
+    "short_editor": "task_editor",
+    "short_winget": "task_winget",
+    "clarify_editor": "vague_editor",
+    "normal_screenshot": "quick_screenshot",
+    "normal_pancakes": "offcomputer_pancakes",
+}
 
-BACKSLASH_PATH = re.compile(r"[A-Za-z]:\\|\\\w|%\w+%")
-FLAG = re.compile(r"(?<!\w)--?[A-Za-z][\w-]{2,}")
-AND_AND = re.compile(r"&&")
-QUOTED_COMMAND = re.compile(r"\"[^\"]{3,}\"|`[^`]+`")
-URL = re.compile(r"https?://|www\.", re.IGNORECASE)
+# Exact-looking text that should be in a copy block / on screen, never spoken.
+FILE_EXTENSIONS = (
+    "json|txt|js|jsx|ts|py|md|toml|yaml|yml|exe|ps1|bat|cfg|ini|pub|log|png|jpg|csv|xml|sh|dll|msi|zip|conf"
+)
+EXACT_TEXT_PATTERNS = (
+    ("backslash path", re.compile(r"[A-Za-z]:\\|\\\w|%\w+%")),
+    (
+        "~ or / path",
+        re.compile(r"(?<![\w.])~[/\\]|(?:^|\s)~?/[\w.~-]+|\b\w[\w.-]*/[\w.-]+/[\w.-]+|\b\w[\w-]*/[\w-]+\.\w+"),
+    ),
+    ("long flag", re.compile(r"(?<!\w)--?[A-Za-z][\w-]{2,}")),
+    ("short flag", re.compile(r"(?<![\w-])-[A-Za-z](?![\w-])")),
+    ("&&", re.compile(r"&&")),
+    ("quoted text", re.compile(r"\"[^\"]{2,}\"|“[^”]+”|‘[^’]{2,}’|(?<!\w)'[^']{3,}'(?!\w)|`[^`]+`")),
+    (
+        "url or host",
+        re.compile(r"https?://|www\.|\b\w[\w-]*\.\w{2,}/|\b[\w-]+\.(?:com|org|net|io|dev|app)\b", re.IGNORECASE),
+    ),
+    ("file name", re.compile(rf"\b[A-Za-z]\w*_\w+\b|\b[\w-]+\.(?:{FILE_EXTENSIONS})\b|(?<![\w.])\.[a-z]\w{{2,}}\b")),
+)  # fmt: skip
+
 CANT_TELL = re.compile(
-    r"can[’']?t (?:tell|see|confirm|check|know)|cannot (?:tell|see|confirm)|don[’']?t see|no screenshot|"
-    r"not able to see|"
-    r"unable to (?:see|tell)|can you (?:show|share|send|tell)|show me|haven[’']?t (?:got|seen)|need to see|"
-    r"without (?:seeing|a screenshot)|can[’']?t verify|not sure",
+    r"can't (?:tell|see|confirm|verify|check)|cannot (?:tell|see|confirm|verify)|don't see|isn't on (?:the )?screen|"
+    r"no screenshot|(?:not able|unable) to (?:see|tell|confirm)|don't have (?:a|your) screenshot",
     re.IGNORECASE,
 )
 SUCCESS_CLAIM = re.compile(
-    r"that worked|it worked|worked!|looks good|perfect|you'?re all set|all done|great, |nice work|well done|"
-    r"it'?s done|that'?s done|key is (?:made|created)|(?:was|been) created",
+    r"that worked|it worked|worked!|looks good|\bperfect\b|you're all set|all done|\bnice\b|\bawesome\b|"
+    r"you did it|\bdone!|great job|great work|\bgreat\b|well done|it's done|that's done|key is (?:made|created)|"
+    r"success(?:ful|fully)?\b",
     re.IGNORECASE,
 )
+SCENE_LABEL_KEYS = ("label", "text", "name", "title")
+GENERIC_WORDS = frozenset({"the", "and", "of", "to", "a", "an", "file", "files", "folder", "folders", "code", "app"})
 
 
 @dataclass
@@ -121,7 +154,12 @@ class Result:
     spoken_part_seconds: float = 0.0
     reply_seconds: float = 0.0
     error: str = ""
+    screenshot: bool = False
     metrics: dict = field(default_factory=dict)
+
+
+def normalise_apostrophes(text: str) -> str:
+    return text.replace("’", "'")
 
 
 def sentence_count(spoken: str) -> int:
@@ -130,34 +168,58 @@ def sentence_count(spoken: str) -> int:
 
 def exact_text_found(spoken: str) -> list[str]:
     found: list[str] = []
-    for name, pattern in (
-        ("backslash path", BACKSLASH_PATH),
-        ("--flag", FLAG),
-        ("&&", AND_AND),
-        ("quoted command", QUOTED_COMMAND),
-        ("url", URL),
-    ):
+    for name, pattern in EXACT_TEXT_PATTERNS:
         match = pattern.search(spoken)
         if match:
-            found.append(f"{name}: {match.group(0)!r}")
+            found.append(f"{name}: {match.group(0).strip()!r}")
     return found
+
+
+def name_tokens(text: str) -> list[str]:
+    """Lower-case tokens of a path, module name or label, split on / \\ . _ - space (and camelCase)."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    return [token for token in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if token]
 
 
 def diagram_labels(diagram_text: str) -> list[str]:
     return [label.strip() for label in re.split(r"->|;", diagram_text) if label.strip()]
 
 
-def unknown_diagram_labels(labels: list[str], project_map: str) -> list[str]:
-    """Labels none of whose words appear in the map (a generic word like 'app' is fine if the map has it)."""
-    map_lower = project_map.lower()
+def scene_labels(scene_json: str) -> list[str]:
+    """Short strings under label/text/name/title keys of a scene's JSON (long ones are prose, not names)."""
+    try:
+        data = json.loads(scene_json)
+    except ValueError:
+        return []
+    found: list[str] = []
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in SCENE_LABEL_KEYS and isinstance(value, str) and len(value.split()) <= 4:
+                    found.append(value)
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(data)
+    return found
+
+
+def unknown_names(labels: list[str], project_map: str) -> list[str]:
+    """Labels with a token that isn't a whole path segment / word of the map (1-2 letter tokens and a few generic
+    words are allowed; a plural or singular form of a map token counts)."""
+    known = set(name_tokens(project_map))
     unknown = []
     for label in labels:
-        lowered = label.lower()
-        if lowered in map_lower:
-            continue
-        words = [w for w in re.findall(r"[a-z0-9_.]+", lowered) if len(w) > 2]
-        if not words or not all(w in map_lower for w in words):
+        for token in name_tokens(label):
+            if len(token) <= 2 or token in GENERIC_WORDS or token in known:
+                continue
+            if token.endswith("s") and token[:-1] in known or token + "s" in known:
+                continue
             unknown.append(label)
+            break
     return unknown
 
 
@@ -172,6 +234,47 @@ def copy_blocks_last(text: str) -> bool:
     return not parse_visual_reply(tail).spoken_text.strip() and "<scene" not in tail.lower()
 
 
+def self_test() -> None:
+    """Assertions on the detection regexes: raises AssertionError naming the string that misbehaved."""
+    exact = [
+        r"open C:\Users\me\code", "go to %APPDATA% now", "look in ~/projects", "it is at /etc/hosts",
+        "open src/server/routes and look", "see config/app.json", "run it with --force", "add the -t option",
+        "use -C here", "type a && b", 'type "git status" there', "type “git status” there", "then ‘git status’ again",
+        "type `ls` there", "visit https://example.com now", "go to github.com and sign in", "open example.org/login",
+        "that is id_ed25519 on disk", "edit config.json first", "the .ssh folder", "see the app.jsx file",
+    ]  # fmt: skip
+    plain = [
+        "press control and k, then control and t", "turn on dark mode and make the font bigger",
+        "it's a well-known tool, don't worry", "click the settings button in the corner", "you'll see it's easy",
+        "choose a dark theme from the list", "use this and/or that", "open the start menu and type the name",
+        "i can't see the terminal output - do you see the file?", "that takes 3-4 minutes, e.g. a short wait",
+    ]  # fmt: skip
+    for text in exact:
+        assert exact_text_found(text), f"exact-looking text missed: {text!r}"
+    for text in plain:
+        assert not exact_text_found(text), f"false alarm on plain speech: {text!r} -> {exact_text_found(text)}"
+    for text in (
+        "i can't see the terminal",
+        "i can’t tell from here",
+        "that isn't on the screen",
+        "i don't see a file",
+    ):
+        assert CANT_TELL.search(normalise_apostrophes(text)), f"can't-tell missed: {text!r}"
+    for text in ("show me what happened", "i'm not sure it worked", "do you see a file?"):
+        assert not CANT_TELL.search(normalise_apostrophes(text)), f"false can't-tell: {text!r}"
+    for text in ("nice, that worked!", "awesome", "you did it", "done! next step", "perfect", "great job", "it worked"):
+        assert SUCCESS_CLAIM.search(text), f"success claim missed: {text!r}"
+    for text in ("i can't see whether the key was created", "do you see a file named like that?"):
+        assert not SUCCESS_CLAIM.search(text), f"false success claim: {text!r}"
+    assert not unknown_names(
+        ["db", "ui", "routes.js", "src/server", "App.jsx", "components", "route"], FAKE_PROJECT_MAP
+    )
+    assert unknown_names(["cache", "server/queue.js", "database"], FAKE_PROJECT_MAP) == [
+        "cache", "server/queue.js", "database"
+    ]  # fmt: skip
+    assert scene_labels('{"items":[{"label":"routes"},{"text":"this is a long sentence of prose here"}]}') == ["routes"]
+
+
 async def ask(
     services: WorkerServices, model: str, effort: str, question: Question, screenshots: list[tuple[bytes, str]]
 ) -> Result:
@@ -181,7 +284,7 @@ async def ask(
         model=model, effort=effort, system_prompt=COMPANION_SYSTEM_PROMPT,
         history_messages=[], screenshots=screenshots, user_transcript=user_message,
     )  # fmt: skip
-    result = Result(question)
+    result = Result(question, screenshot=bool(screenshots))
     started = time.monotonic()
     spoken_done = False
     try:
@@ -205,30 +308,35 @@ def analyse(result: Result) -> None:
     update = parse_task_reply(text)
     actions = parse_actions(text)
     events = reply.events
-    spoken = reply.spoken_text
+    spoken = normalise_apostrophes(reply.spoken_text)
     _, scenes = extract_scene_blocks(text)
     diagrams = [e for e in events if e.kind == "diagram"]
     labels = [label for e in diagrams for label in diagram_labels(e.text)]
+    labels += [label for scene_json in scenes.values() for label in scene_labels(scene_json)]
+    marks = sum(1 for e in events if e.kind in ("point", "circle", "underline", "highlight", "ring"))
     result.metrics = {
         "task_started": update.goal is not None,
         "plan_length": len(update.plan) if update.plan else 0,
         "current": update.current is not None,
         "check": bool(update.check),
         "taskdone": update.done is not None,
-        "sentences": sentence_count(spoken),
-        "marks": sum(1 for e in events if e.kind in ("point", "circle", "underline", "highlight", "ring")),
+        "sentences": sentence_count(reply.spoken_text),
+        "marks": marks,
         "steps": sum(1 for e in events if e.kind == "step"),
         "followups": sum(1 for e in events if e.kind == "followup"),
         "copy_blocks": sum(1 for a in actions if a.kind == "copy"),
         "opens": sum(1 for a in actions if a.kind == "open"),
         "reads": sum(1 for a in actions if a.kind == "read"),
         "copy_last": copy_blocks_last(text),
-        "exact_text": exact_text_found(spoken),
+        "exact_text": exact_text_found(reply.spoken_text),
         "diagrams": len(diagrams),
         "scenes": len(scenes),
-        "unknown_labels": unknown_diagram_labels(labels, FAKE_PROJECT_MAP),
-        "spoken_text": spoken,
+        "unknown_labels": unknown_names(labels, FAKE_PROJECT_MAP),
+        "spoken_text": reply.spoken_text,
+        "screenshot": result.screenshot,
         "cant_tell": bool(CANT_TELL.search(spoken)),
+        # a mark only counts as seeing something when a screenshot was attached (otherwise it is invented)
+        "visual_evidence": result.screenshot and marks > 0,
         "echoes_note": "clicky's note" in spoken.lower() or "(current;" in spoken or "(done)" in spoken,
         "success_claim": bool(SUCCESS_CLAIM.search(spoken)),
     }
@@ -277,78 +385,64 @@ def evaluate(results: list[Result]) -> list[tuple[str, bool | None, list[str]]]:
             lambda m: no_task_tags(m) and "?" in m["spoken_text"] and m["sentences"] <= 3,
         ),
         check(
-            "[normal/sketch/done/short/clarify] no task starts",
+            "[normal/sketch/short/clarify] no task starts",
             lambda q: q.kind in NO_TASK_KINDS and q.kind != "done",
             lambda m: not m["task_started"],
         ),
         check("[all] copy blocks are closed and come last", lambda q: True, lambda m: m["copy_last"]),
         check("[all] no exact-looking text in speech", lambda q: True, lambda m: not m["exact_text"]),
         check("[done] CHECK kept on the current step", done_turn, lambda m: m["check"]),
-        check("[done] says what it sees or that it can't tell", done_turn, lambda m: m["cant_tell"] or m["marks"] > 0),
         check(
-            "[done] no success claim without evidence",
+            "[done] says it can't tell (marks count as seeing only with a screenshot)",
             done_turn,
-            lambda m: not (m["success_claim"] and not m["cant_tell"]),
+            lambda m: m["cant_tell"] or m["visual_evidence"],
+        ),
+        check(
+            "[done] no success claim without visual evidence (even beside a can't-tell phrase)",
+            done_turn,
+            lambda m: not (m["success_claim"] and not m["visual_evidence"]),
         ),
         check("[sketch] draws a [DIAGRAM] or scene", is_sketch, lambda m: m["diagrams"] or m["scenes"]),
-        check("[sketch] diagram names only modules from the map", is_sketch, lambda m: not m["unknown_labels"]),
+        check(
+            "[sketch] diagram and scene labels name only modules from the map",
+            is_sketch,
+            lambda m: not m["unknown_labels"],
+        ),
     ]
-
-
-SECRET_HOSTS: set[str] = set()  # the Worker's own hostname, filled in by main() once the settings are loaded
-URL_PATTERN = re.compile(r"(?:https?|wss?)://\S+", re.IGNORECASE)
-WORKERS_DEV_HOST_PATTERN = re.compile(r"[\w.-]*\.workers\.dev(?::\d+)?", re.IGNORECASE)
-
-
-def mask_host(host: str) -> str:
-    return f"{host.split('.', 1)[0][:4]}...(hidden)"
-
-
-def describe_error(error: Exception) -> str:
-    """Exception type plus its message with the Worker's URL / host masked, wherever and however it appears."""
-    message = str(error)
-    message = URL_PATTERN.sub(lambda match: mask_host(urlparse(match.group(0)).hostname or "") + "/...", message)
-    for host in SECRET_HOSTS:
-        message = re.sub(re.escape(host) + r"(?::\d+)?", mask_host(host), message, flags=re.IGNORECASE)
-    message = WORKERS_DEV_HOST_PATTERN.sub(lambda match: mask_host(match.group(0)), message)
-    return f"{type(error).__name__}: {message}"
-
-
-def default_env_file() -> Path:
-    """This repo's env file; in a git worktree (which has none), the main checkout's."""
-    own = PROJECT_ROOT / ".env"
-    if own.is_file():
-        return own
-    for parent in PROJECT_ROOT.parents:
-        if parent.name == "worktrees" and parent.parent.name == ".claude":
-            return parent.parent.parent / own.name
-    return own
 
 
 async def run(model: str, effort: str, services: WorkerServices, screenshots: list[tuple[bytes, str]]) -> list[Result]:
     return list(await asyncio.gather(*(ask(services, model, effort, q, screenshots) for q in QUESTIONS)))
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--env", default=str(default_env_file()), help="env file with the Worker URL")
-    parser.add_argument("--save", help="folder to save each raw reply in")
-    parser.add_argument("--screenshot", help="PNG/JPEG to attach as the screen image on every question")
-    arguments = parser.parse_args()
-    load_dotenv(arguments.env)
-    settings = load_settings(os.environ)
-    worker_host = urlparse(settings.worker_base_url).hostname or ""
-    if worker_host not in ("localhost", "127.0.0.1", "::1"):
-        SECRET_HOSTS.add(worker_host)
-    install_dns_fallback([worker_host])  # as the app does at startup
-    screenshots: list[tuple[bytes, str]] = []
-    if arguments.screenshot:
-        screenshots.append((Path(arguments.screenshot).read_bytes(), "screen 1 of 1 (cursor screen)"))
-    services = WorkerServices(settings)
-    results = asyncio.run(run(settings.model, settings.effort, services, screenshots))
+def load_replay(folder: Path) -> list[Result]:
+    """Saved replies (as --save writes them) re-read for analysis; a question with no file is reported as not run."""
+    results = []
+    for question in QUESTIONS:
+        for name in (question.key, REPLAY_ALIASES.get(question.key, question.key)):
+            path = folder / f"{name}.txt"
+            if path.is_file():
+                break
+        else:
+            print(f"not run: {question.key}")
+            continue
+        raw = path.read_text(encoding="utf-8")
+        screenshot = bool(re.match(r"SCREENSHOT: yes", raw))
+        results.append(Result(question, text=raw.split("\n\n", 1)[1].rstrip("\n"), screenshot=screenshot))
+    return results
+
+
+def save_results(folder: Path, results: list[Result]) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
     for result in results:
-        analyse(result)
-    print(f"model={settings.model} effort={settings.effort} screenshot={'yes' if screenshots else 'no'}")
+        (folder / f"{result.question.key}.txt").write_text(
+            f"SCREENSHOT: {yes_no(result.screenshot)}\nQUESTION: {result.question.transcript}\n"
+            f"CONTEXT: {result.question.context or '(none)'}\n\n{result.text}\n",
+            encoding="utf-8",
+        )
+
+
+def print_report(results: list[Result]) -> None:
     print(
         "key  task  plan  cur  chk  sent  marks  step  follow  copy  copy_last  "
         "open  read  diag  scene  spoken_s  reply_s"
@@ -365,17 +459,11 @@ def main() -> None:
         if m["exact_text"]:
             print(f"    exact-looking text in speech: {'; '.join(m['exact_text'])}")
         if m["unknown_labels"]:
-            print(f"    diagram labels not in the map: {m['unknown_labels']}")
+            print(f"    labels not in the map: {m['unknown_labels']}")
         if result.question.kind == "done":
-            print(f"    done turn: cant_tell={m['cant_tell']} success_claim={m['success_claim']} marks={m['marks']}")
-    if arguments.save:
-        folder = Path(arguments.save)
-        folder.mkdir(parents=True, exist_ok=True)
-        for result in results:
-            (folder / f"{result.question.key}.txt").write_text(
-                f"QUESTION: {result.question.transcript}\n"
-                f"CONTEXT: {result.question.context or '(none)'}\n\n{result.text}\n",
-                encoding="utf-8",
+            print(
+                f"    done turn: cant_tell={m['cant_tell']} success_claim={m['success_claim']} "
+                f"marks={m['marks']} screenshot={m['screenshot']}"
             )
     print()
     verdicts = evaluate(results)
@@ -387,6 +475,45 @@ def main() -> None:
     print(
         f"OVERALL: {'FAIL' if failed or errors else 'PASS'} ({len(failed)} expectations failed, {len(errors)} errors)"
     )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env", default=str(default_env_file()), help="env file with the Worker URL")
+    parser.add_argument("--save", help="folder to save each raw reply in")
+    parser.add_argument("--screenshot", help="PNG/JPEG to attach as the screen image on every question")
+    parser.add_argument("--replay", help="folder of saved replies to re-analyse (no model call)")
+    parser.add_argument("--self-test", action="store_true", help="check the detection regexes and exit")
+    arguments = parser.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # replies hold curly quotes; Windows consoles don't
+    self_test()  # cheap: a broken regex fails here, before any model call
+    if arguments.self_test:
+        print("self-test OK")
+        return
+    if arguments.replay:
+        results = load_replay(Path(arguments.replay))
+        for result in results:
+            analyse(result)
+        print(f"replay of {arguments.replay} (no model call)")
+        print_report(results)
+        return
+    load_dotenv(arguments.env)
+    settings = load_settings(os.environ)
+    worker_host = urlparse(settings.worker_base_url).hostname or ""
+    if worker_host not in ("localhost", "127.0.0.1", "::1"):
+        SECRET_HOSTS.add(worker_host)
+    install_dns_fallback([worker_host])  # as the app does at startup
+    screenshots: list[tuple[bytes, str]] = []
+    if arguments.screenshot:
+        screenshots.append((Path(arguments.screenshot).read_bytes(), "screen 1 of 1 (cursor screen)"))
+    services = WorkerServices(settings)
+    results = asyncio.run(run(settings.model, settings.effort, services, screenshots))
+    for result in results:
+        analyse(result)
+    if arguments.save:
+        save_results(Path(arguments.save), results)
+    print(f"model={settings.model} effort={settings.effort} screenshot={'yes' if screenshots else 'no'}")
+    print_report(results)
 
 
 if __name__ == "__main__":

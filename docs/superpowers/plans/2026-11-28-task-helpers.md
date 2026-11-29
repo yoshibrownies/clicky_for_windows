@@ -105,8 +105,10 @@ def test_parses_a_task_start():
         "[TASK:set up git] [PLAN:check git; set your name; set your email] first [CURRENT:1] "
         "[CHECK:the terminal prints git version]"
     )
-    assert update == TaskUpdate("set up git", ("check git", "set your name", "set your email"), 1,
-                                "the terminal prints git version", None)
+    assert update == TaskUpdate(
+        "set up git", ("check git", "set your name", "set your email"), 1, "the terminal prints git version", None
+    )
+
 
 def test_first_of_each_tag_wins_and_limits_apply():
     steps = "; ".join(f"s{i}" for i in range(12))
@@ -114,37 +116,48 @@ def test_first_of_each_tag_wins_and_limits_apply():
     assert len(update.goal) <= MAX_TASK_GOAL and update.goal.startswith("g")
     assert len(update.plan) == MAX_PLAN_STEPS
 
+
 def test_bad_items_are_dropped_not_raised():
     update = parse_task_reply("[PLAN:only one] [CURRENT:two] [CHECK:] [TASKDONE:]")
     assert update.plan is None and update.current is None and update.check is None and update.done == ""
 
+
 def test_new_task_starts_at_step_one():
     assert apply_task_update(None, TaskUpdate(goal="g", plan=("a", "b", "c"))) == TaskState("g", ("a", "b", "c"), 0)
+
 
 def test_tags_without_a_task_are_ignored():
     assert apply_task_update(None, TaskUpdate(plan=("a", "b"), current=2)) is None
 
+
 def test_current_advances_and_clears_the_old_check():
     state = TaskState("g", ("a", "b", "c"), 0, check="a done")
-    assert apply_task_update(state, TaskUpdate(current=2, check="b done")) == TaskState("g", ("a", "b", "c"), 1, "b done")
+    assert apply_task_update(state, TaskUpdate(current=2, check="b done")) == TaskState(
+        "g", ("a", "b", "c"), 1, "b done"
+    )
     assert apply_task_update(state, TaskUpdate(current=2)).check == ""
+
 
 def test_replan_inserts_fix_steps():
     new = apply_task_update(TaskState("g", ("a", "b", "c"), 1), TaskUpdate(plan=("a", "fix it", "b", "c"), current=2))
     assert new.steps == ("a", "fix it", "b", "c") and new.current == 1
+
 
 def test_current_is_clamped_to_the_plan():
     state = TaskState("g", ("a", "b"), 0)
     assert apply_task_update(state, TaskUpdate(current=9)).current == 1
     assert apply_task_update(state, TaskUpdate(current=0)).current == 0
 
+
 def test_taskdone_finishes_with_every_step_done():
     new = apply_task_update(TaskState("g", ("a", "b"), 1), TaskUpdate(done="all set"))
     assert new.finished and new.current == 2 and new.finished_text == "all set"
 
+
 def test_step_back_stops_at_the_first_step():
     assert step_back(TaskState("g", ("a", "b"), 1)).current == 0
     assert step_back(TaskState("g", ("a", "b"), 0)).current == 0
+
 
 def test_context_text_names_done_current_and_check():
     text = task_context_text(TaskState("set up git", ("check git", "set name", "set email"), 1, check="no error"))
@@ -153,12 +166,15 @@ def test_context_text_names_done_current_and_check():
     assert "2. set name (current; when it's done the screen shows: no error)" in text
     assert "3. set email" in text
 
+
 def test_no_context_without_an_active_task():
     assert task_context_text(None) == ""
     assert task_context_text(TaskState("g", ("a", "b"), 2, finished=True)) == ""
 
+
 def test_task_tags_never_reach_speech():
     from clicky.visuals import parse_visual_reply
+
     reply = parse_visual_reply("click here. [TASK:g] [PLAN:a; b] [CURRENT:1] [CHECK:x] [TASKDONE:y]")
     assert reply.spoken_text == "click here." and reply.events == ()
 ```
@@ -235,32 +251,43 @@ def test_copy_block_keeps_text_exactly():
     (action,) = parse_actions(text)
     assert action == Action("copy", "settings", '{"a": ["b"], "path": "C:\\\\Users\\\\me"}\n  next line', "add")
 
+
 def test_unknown_how_becomes_paste_and_caps_apply():
     blocks = "".join(f'<copy label="c{i}" how="shout">x{i}</copy>' for i in range(5))
     assert [a.how for a in parse_actions(blocks)] == ["paste"] * MAX_COPIES
 
+
 def test_open_and_read_tags_become_actions():
     actions = parse_actions("go [OPEN:display settings|ms-settings:display] and [READ:%APPDATA%\\my app\\config.json]")
-    assert actions == (Action("open", "display settings", "ms-settings:display"),
-                       Action("read", "%APPDATA%\\my app\\config.json", "%APPDATA%\\my app\\config.json"))
+    assert actions == (
+        Action("open", "display settings", "ms-settings:display"),
+        Action("read", "%APPDATA%\\my app\\config.json", "%APPDATA%\\my app\\config.json"),
+    )
+
 
 def test_half_streamed_copy_block_is_never_spoken():
     from clicky.visuals import visible_text
+
     assert visible_text('click run. <copy label="x" how="run">git sta') == "click run."
     assert visible_text("click run. <cop") == "click run."
 
+
 def test_first_block_start_finds_copy_or_scene():
     from clicky.visuals import first_block_start
+
     assert first_block_start('ab <COPY label="x">y</copy> <scene name="s">{}</scene>') == 3
     assert first_block_start("no blocks") == -1
+
 
 def test_https_link_shows_its_host():
     target = resolve_open_target("https://git-scm.com/downloads")
     assert target.ok and target.url == "https://git-scm.com/downloads" and target.display == "git-scm.com"
 
+
 def test_settings_page():
     assert resolve_open_target("ms-settings:display").display == "Windows Settings: display"
     assert not resolve_open_target("ms-settings:../../x").ok
+
 
 def test_existing_folder_and_text_file_open(tmp_path, monkeypatch):
     (tmp_path / "my app").mkdir()
@@ -269,12 +296,19 @@ def test_existing_folder_and_text_file_open(tmp_path, monkeypatch):
     assert resolve_open_target("%APPDATA%\\my app").is_local
     assert resolve_open_target("%APPDATA%/my app/config.json").ok
 
+
 def test_refuses_programs_scripts_links_and_unc(tmp_path):
     for name in ("run.exe", "a.bat", "a.cmd", "a.ps1", "a.vbs", "a.js", "a.py", "a.lnk", "a.url", "a.reg", "a.msi"):
         (tmp_path / name).write_text("x")
         assert not resolve_open_target(str(tmp_path / name)).ok, name
-    for bad in ("file:///C:/Windows/notepad.exe", "javascript:alert(1)", "http://example.com", "ftp://x",
-                "\\\\server\\share", str(tmp_path / "missing.txt")):
+    for bad in (
+        "file:///C:/Windows/notepad.exe",
+        "javascript:alert(1)",
+        "http://example.com",
+        "ftp://x",
+        "\\\\server\\share",
+        str(tmp_path / "missing.txt"),
+    ):
         assert not resolve_open_target(bad).ok, bad
 ```
 
@@ -353,20 +387,24 @@ def test_valid_json_report_has_numbered_masked_lines(tmp_path):
     assert report.found and "   2| " in report.text and '"abc"' not in report.text
     assert "JSON is valid" in report.text and "1 value hidden" in report.summary
 
+
 def test_json_error_gives_line_and_column(tmp_path):
     path = tmp_path / "c.json"
     path.write_text('{\n  "a": 1,\n}')
     assert "JSON error at line 3, column 1" in read_for_model(str(path)).text
+
 
 def test_comments_are_called_out(tmp_path):
     path = tmp_path / "c.json"
     path.write_text('{\n  // note\n  "a": 1\n}')
     assert "comments" in read_for_model(str(path)).text
 
+
 def test_toml_error(tmp_path):
     path = tmp_path / "p.toml"
     path.write_text("[a]\nb = \n")
     assert "TOML error at line 2" in read_for_model(str(path)).text
+
 
 def test_windows_encodings(tmp_path):
     utf16 = tmp_path / "u16.json"
@@ -377,12 +415,14 @@ def test_windows_encodings(tmp_path):
     assert "byte-order mark" in read_for_model(str(bom)).text
     assert decode_text("café".encode("cp1252")) == ("café", "cp1252")
 
+
 def test_paths_and_programs_are_checked(tmp_path):
     path = tmp_path / "c.json"
     path.write_text('{"command": "surely-not-a-real-program-xyz", "args": ["C:\\\\definitely\\\\missing\\\\x.js"]}')
     text = read_for_model(str(path)).text
     assert "surely-not-a-real-program-xyz" in text and "not on PATH" in text
     assert "C:\\definitely\\missing\\x.js" in text and "not found" in text
+
 
 def test_refused_and_binary_files(tmp_path):
     key = tmp_path / "id_ed25519"
@@ -393,11 +433,13 @@ def test_refused_and_binary_files(tmp_path):
     blob.write_bytes(b"\x00\x01" * 100)
     assert "binary" in read_for_model(str(blob)).text
 
+
 def test_big_log_sends_its_tail(tmp_path):
     log = tmp_path / "app.log"
     log.write_text("".join(f"line {i}\n" for i in range(20000)))
     text = read_for_model(str(log)).text
     assert "line 19999" in text and "line 5\n" not in text
+
 
 def test_missing_file_lists_the_nearest_folder(tmp_path, monkeypatch):
     (tmp_path / "real app").mkdir()
@@ -445,31 +487,56 @@ def test_missing_file_lists_the_nearest_folder(tmp_path, monkeypatch):
 
 ```python
 def test_map_lists_tree_skipping_noise(tmp_path):
-    make_tree(tmp_path, {"app/main.py": "from app import db\n", "app/db.py": "", "node_modules/x/i.js": "",
-                         ".git/HEAD": "", "README.md": "# Demo\nA small app.\n"})
+    make_tree(
+        tmp_path,
+        {
+            "app/main.py": "from app import db\n",
+            "app/db.py": "",
+            "node_modules/x/i.js": "",
+            ".git/HEAD": "",
+            "README.md": "# Demo\nA small app.\n",
+        },
+    )
     text, summary = build_project_map(tmp_path)
     assert "app/" in text and "main.py" in text and "node_modules" not in text and ".git" not in text
     assert "# Demo" in text and "files" in summary
 
+
 def test_manifests_are_summarised(tmp_path):
-    make_tree(tmp_path, {"package.json": '{"name": "web", "scripts": {"dev": "vite"}, "dependencies": {"react": "1"}}',
-                         "pyproject.toml": '[project]\nname = "svc"\ndependencies = ["httpx"]\n'})
+    make_tree(
+        tmp_path,
+        {
+            "package.json": '{"name": "web", "scripts": {"dev": "vite"}, "dependencies": {"react": "1"}}',
+            "pyproject.toml": '[project]\nname = "svc"\ndependencies = ["httpx"]\n',
+        },
+    )
     text, _ = build_project_map(tmp_path)
     for word in ("web", "dev", "react", "svc", "httpx"):
         assert word in text
 
+
 def test_internal_import_links(tmp_path):
-    make_tree(tmp_path, {"pkg/__init__.py": "", "pkg/a.py": "from pkg import b\nimport os\n", "pkg/b.py": "",
-                         "web/index.ts": "import { x } from './util'\n", "web/util.ts": ""})
+    make_tree(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "pkg/a.py": "from pkg import b\nimport os\n",
+            "pkg/b.py": "",
+            "web/index.ts": "import { x } from './util'\n",
+            "web/util.ts": "",
+        },
+    )
     text, _ = build_project_map(tmp_path)
     assert "pkg.a -> pkg.b" in text and "web/index.ts -> web/util.ts" in text
     assert "-> os" not in text
+
 
 def test_big_folders_are_summarised_and_budget_holds(tmp_path):
     make_tree(tmp_path, {f"data/f{i}.py": "import json\n" for i in range(3000)})
     started = time.monotonic()
     text, _ = build_project_map(tmp_path)
     assert time.monotonic() - started < 10 and len(text) <= MAP_BUDGET_CHARS and "more files" in text
+
 
 def test_folder_report_is_masked(tmp_path):
     secret_like = "a1B2" * 10
@@ -521,6 +588,7 @@ def test_folder_report_is_masked(tmp_path):
 def user_text(services, index=0):
     return services.request_bodies[index]["messages"][-1]["content"][-1]["text"]
 
+
 def test_task_context_goes_in_the_user_message_not_history(runner):
     services = FakeServices(reply_chunks=("ok.",))
     controller, recorded = make_controller(runner, services)
@@ -532,6 +600,7 @@ def test_task_context_goes_in_the_user_message_not_history(runner):
     controller.handle_playback_finished()
     assert controller.history.as_messages()[0]["content"] == "done"
 
+
 def test_reply_task_tags_update_the_task(runner):
     services = FakeServices(reply_chunks=("open settings. [TASK:g] [PLAN:a; b] [CURRENT:1] [CHECK:c]",))
     controller, _ = make_controller(runner, services)
@@ -540,6 +609,7 @@ def test_reply_task_tags_update_the_task(runner):
     controller.ask_typed("help me")
     wait_until(lambda: changes)
     assert changes[-1] == TaskState("g", ("a", "b"), 0, "c") == controller.task
+
 
 def test_back_is_applied_before_the_turn(runner):
     services = FakeServices(reply_chunks=("ok.",))
@@ -550,12 +620,14 @@ def test_back_is_applied_before_the_turn(runner):
     assert controller.task.current == 1
     assert "go back a step" in user_text(services) and "2. b (current" in user_text(services)
 
+
 def test_step_commands_need_a_task(runner):
     services = FakeServices()
     controller, _ = make_controller(runner, services)
     controller.handle_step_command("done")
     QCoreApplication.processEvents()
     assert services.request_bodies == []
+
 
 def test_actions_arrive_after_the_reply(runner):
     services = FakeServices(reply_chunks=("run it. ", '<copy label="status" how="run">git status</copy>'))
@@ -566,6 +638,7 @@ def test_actions_arrive_after_the_reply(runner):
     wait_until(lambda: batches)
     assert batches[0] == (Action("copy", "status", "git status", "run"),)
 
+
 def test_read_and_ask_sends_the_report_and_remembers_a_summary(runner, tmp_path):
     path = tmp_path / "c.json"
     path.write_text('{"a": 1,}')
@@ -573,10 +646,13 @@ def test_read_and_ask_sends_the_report_and_remembers_a_summary(runner, tmp_path)
     controller, _ = make_controller(runner, services)
     controller.read_and_ask(str(path))
     wait_until(lambda: controller.state is CompanionState.RESPONDING)
-    assert user_text(services).startswith(f"(you asked to read {path})") and "JSON error at line 1" in user_text(services)
+    assert user_text(services).startswith(f"(you asked to read {path})") and "JSON error at line 1" in user_text(
+        services
+    )
     controller.handle_playback_finished()
     remembered = controller.history.as_messages()[0]["content"]
     assert remembered.startswith(f"(read {path}:") and "trailing" not in remembered
+
 
 def test_forget_ends_the_task(runner):
     controller, _ = make_controller(runner, FakeServices())
@@ -684,6 +760,7 @@ def test_window_never_takes_focus():
     assert panel.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
     assert panel.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
+
 def test_tags_alone_cause_no_side_effects():
     copied, opened, reads = [], [], []
     panel = TaskPanel(copy_text=copied.append, open_url=lambda url: opened.append(url) or True)
@@ -692,15 +769,22 @@ def test_tags_alone_cause_no_side_effects():
     panel.set_task(TaskState("g", ("a", "b"), 0))
     assert panel.isVisible() and copied == [] and opened == [] and reads == []
 
+
 def test_copy_open_read_only_on_press(tmp_path):
     copied, opened, reads = [], [], []
     panel = TaskPanel(copy_text=copied.append, open_url=lambda url: opened.append(url.toString()) or True)
     panel.read_requested.connect(reads.append)
-    panel.set_actions((Action("copy", "a", "git status", "run"), Action("open", "x", "https://example.com"),
-                       Action("read", str(tmp_path), str(tmp_path))))
+    panel.set_actions(
+        (
+            Action("copy", "a", "git status", "run"),
+            Action("open", "x", "https://example.com"),
+            Action("read", str(tmp_path), str(tmp_path)),
+        )
+    )
     for index in range(3):
         panel.press_action(index)
     assert copied == ["git status"] and opened == ["https://example.com"] and reads == [str(tmp_path)]
+
 
 def test_open_revalidates_at_click_time(tmp_path):
     note = tmp_path / "n.txt"
@@ -712,6 +796,7 @@ def test_open_revalidates_at_click_time(tmp_path):
     panel.press_action(0)
     assert opened == []
 
+
 def test_missing_read_target_offers_read_and_choose(tmp_path):
     reads = []
     panel = TaskPanel(choose_file=lambda: str(tmp_path / "picked.json"), choose_folder=lambda: str(tmp_path))
@@ -721,6 +806,7 @@ def test_missing_read_target_offers_read_and_choose(tmp_path):
     panel.press_choose(0)
     panel.press_choose(1)
     assert reads == ["c:\\nope\\x.json", str(tmp_path / "picked.json"), str(tmp_path)]
+
 
 def test_step_buttons_and_close():
     commands, closed = [], []
@@ -733,16 +819,18 @@ def test_step_buttons_and_close():
     panel.press_close()
     assert commands == ["done", "repeat", "back"] and closed == [1] and not panel.isVisible()
 
+
 def test_lifecycle():
     panel = TaskPanel(loose_hide_seconds=0.05)
     panel.set_task(TaskState("g", ("a", "b"), 0))
     panel.set_actions((Action("copy", "a", "x", "paste"),))
-    panel.set_actions(())                                  # a reply with no actions keeps the old ones
+    panel.set_actions(())  # a reply with no actions keeps the old ones
     assert panel.actions() == (Action("copy", "a", "x", "paste"),)
     panel.clear_loose()
-    assert panel.isVisible()                               # clearing never ends a task
+    assert panel.isVisible()  # clearing never ends a task
     panel.set_task(None)
-    wait_until(lambda: not panel.isVisible())              # loose actions hide on their own
+    wait_until(lambda: not panel.isVisible())  # loose actions hide on their own
+
 
 def test_area_changed_follows_visibility():
     areas = []
@@ -806,9 +894,15 @@ def test_area_changed_follows_visibility():
 ```python
 def test_prompt_task_limits_match_the_parser():
     lowered = COMPANION_SYSTEM_PROMPT.lower()
-    for phrase in (f"a plan of {MIN_PLAN_STEPS} to {MAX_PLAN_STEPS} steps", f"up to {MAX_COPIES} copy blocks",
-                   f"up to {MAX_OPENS} open buttons", f"up to {MAX_READS} reads", f"up to {MAX_COPY_TEXT} characters"):
+    for phrase in (
+        f"a plan of {MIN_PLAN_STEPS} to {MAX_PLAN_STEPS} steps",
+        f"up to {MAX_COPIES} copy blocks",
+        f"up to {MAX_OPENS} open buttons",
+        f"up to {MAX_READS} reads",
+        f"up to {MAX_COPY_TEXT} characters",
+    ):
         assert phrase in lowered, phrase
+
 
 def test_task_examples_parse_and_follow_the_task_shape():
     task_examples = [ex for ex in _prompt_examples() if "[TASK:" in ex or "[CURRENT:" in ex]
@@ -819,6 +913,7 @@ def test_task_examples_parse_and_follow_the_task_shape():
         assert "[STEP:" not in ex and "[FOLLOWUP:" not in ex
         assert any(e.kind in ("point", "circle", "underline") for e in parse_visual_reply(ex).events)
 
+
 def test_examples_use_copy_open_and_read_and_copy_blocks_come_last():
     examples = _prompt_examples()
     assert {a.kind for ex in examples for a in parse_actions(ex)} == {"copy", "open", "read"}
@@ -826,10 +921,12 @@ def test_examples_use_copy_open_and_read_and_copy_blocks_come_last():
         if "<copy" in ex:
             assert first_block_start(ex) > ex.rfind("]")
 
+
 def test_prompt_keeps_exact_text_out_of_speech_and_states_the_exception():
     lowered = COMPANION_SYSTEM_PROMPT.lower()
     assert "never spoken" in lowered and "4 to 8 sentences" in lowered
     assert "never say it worked without naming what you see" in lowered
+
 
 def test_task_examples_stay_general():
     lowered = COMPANION_SYSTEM_PROMPT.lower()

@@ -246,3 +246,13 @@ def test_copy_like_prose_does_not_end_the_spoken_part():
     text = 'the <copyright> line. <copy label="x">y</copy>'
     assert first_block_start(text) == text.index("<copy label")
     assert first_block_start("a <scenery> b") == -1
+
+
+def test_open_refuses_short_8_3_name_components(tmp_path):
+    folder = tmp_path / "PROGRA~1"
+    folder.mkdir()
+    (folder / "a.txt").write_text("x")
+    (tmp_path / "notes~old.txt").write_text("x")
+    assert "short (8.3)" in resolve_open_target(str(folder / "a.txt")).reason
+    assert "short (8.3)" in resolve_open_target(str(folder)).reason
+    assert resolve_open_target(str(tmp_path / "notes~old.txt")).ok

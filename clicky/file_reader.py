@@ -13,7 +13,13 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from clicky.actions import expand_user_path, looks_like_network_path, safe_local_path
+from clicky.actions import (
+    SHORT_NAME_REASON,
+    expand_user_path,
+    has_short_name_component,
+    looks_like_network_path,
+    safe_local_path,
+)
 from clicky.masking import mask_secrets
 
 MAX_READ_BYTES = 64 * 1024
@@ -33,7 +39,7 @@ _REFUSED_SUFFIXES = {
     ".kdbx": "password store",
 }
 _BROWSER_STORE_NAMES = {"login data", "cookies", "web data"}
-_CREDENTIAL_FILE_NAMES = {".netrc", "_netrc", ".pgpass"}
+_CREDENTIAL_FILE_NAMES = {".netrc", "_netrc", ".pgpass", "pgpass.conf"}
 _CREDENTIAL_FOLDERS = (("microsoft", "credentials"), ("microsoft", "protect"), ("microsoft", "vault"))
 _ENCODING_LABELS = {"utf-8": "UTF-8", "utf-8-sig": "UTF-8 with BOM", "utf-16": "UTF-16", "cp1252": "cp1252"}
 JSONC_VALID_LINE = "File is valid JSON with comments (JSONC)."
@@ -75,6 +81,8 @@ def _refusal_reason(path: Path) -> str | None:
     so `key.ppk.`, `key.ppk ` and `Microsoft\\x\\..\\Credentials` can't slip past."""
     parts = [_windows_name(part) for part in normalized_path(path).parts]
     name = parts[-1] if parts else ""
+    if has_short_name_component("\\".join(parts)):
+        return SHORT_NAME_REASON
     if name.startswith(_PRIVATE_KEY_PREFIXES):
         return "private key"
     if name == ".git-credentials":

@@ -46,7 +46,7 @@ _COMMAND_LINE_FLAG = re.compile(
 )
 # The same in a JSON/TOML argument list: `"--password", "value"` (a quoted flag, a comma, the quoted value).
 _ARRAY_FLAG = re.compile(
-    r"""(?P<flag>(?<![\w-])(?P<quote>["'])--?[A-Za-z][\w.\-]{0,79}(?P=quote))(?P<sep>[ \t]*,[ \t]*)"""
+    r"""(?P<flag>(?<![\w-])(?P<quote>["'])--?[A-Za-z][\w.\-]{0,79}(?P=quote))(?P<sep>[ \t]*,\s*(?:\d+\|\s*)?)"""
     r"""(?P<value>""" + _QUOTED + r")"
 )
 # A keyboard shortcut, as keybinding files write it under "key": "ctrl+shift+p", "f5", "ctrl+k ctrl+c". A bare word

@@ -161,6 +161,17 @@ def safe_local_path(text: str | Path) -> Path | None:
     return Path(expanded)
 
 
+_SHORT_NAME_TAIL = re.compile(r"~\d+(?:\.[^.]*)?$")
+SHORT_NAME_REASON = "short (8.3) file names aren't read — use the full name"
+
+
+def has_short_name_component(path: str | Path) -> bool:
+    """True when a path component looks like a Windows 8.3 short name (`PROGRA~1`, `VAULT~1.KDB`): it can stand for a
+    long name the refusal rules would have caught. Decided on the text alone, never expanded."""
+    parts = re.split(r"[\\/]+", str(path))
+    return any(_SHORT_NAME_TAIL.search(part.rstrip(". ")) for part in parts)
+
+
 def is_safe_local_path(text: str | Path) -> bool:
     return safe_local_path(text) is not None
 
@@ -273,6 +284,8 @@ def _resolve_local(text: str) -> OpenTarget:
         if looks_like_network_path(text) or looks_like_network_path(expand_user_path(text)):
             return _refuse("network paths aren't opened")
         return _refuse("only full paths that start with a drive letter are opened")
+    if has_short_name_component(path):
+        return _refuse(SHORT_NAME_REASON)
     expanded = str(path)
     try:
         if path.is_dir():

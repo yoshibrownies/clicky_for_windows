@@ -1,3 +1,5 @@
+import json
+
 from clicky.file_reader import decode_text, read_for_model
 
 
@@ -227,3 +229,49 @@ def test_jsonc_with_comments_is_reported_valid(tmp_path):
     assert "valid JSON with comments (JSONC)" in report.text and "JSON error" not in report.text
     assert "not valid strict JSON" in report.text
     assert "valid (with comments)" in report.summary and "invalid" not in report.summary
+
+
+def test_short_8_3_names_are_refused_on_the_text_alone(tmp_path):
+    marker = "SHORTNAME" + "-MATERIAL"
+    for parts in (
+        ("MICROS~1", "CREDEN~1", "blob.txt"),
+        ("NETRC~1",),
+        ("GIT-CR~1",),
+        ("ID_ED2~1",),
+        ("VAULT~1.KDB",),
+    ):
+        target = tmp_path.joinpath(*parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(marker)
+        report = read_for_model(str(target))
+        assert marker not in report.text and "Content:" not in report.text, parts
+        assert report.summary.startswith("refused") and "short (8.3)" in report.text, parts
+
+
+def test_a_tilde_name_without_a_digit_is_still_read(tmp_path):
+    path = tmp_path / "notes~old.txt"
+    path.write_text("plain notes")
+    report = read_for_model(str(path))
+    assert "plain notes" in report.text and not report.summary.startswith("refused")
+
+
+def test_pgpass_conf_is_refused(tmp_path):
+    path = tmp_path / "PGPASS.CONF"
+    path.write_text("localhost:5432:db:user:pg-MATERIAL")
+    report = read_for_model(str(path))
+    assert "MATERIAL" not in report.text and "won't read" in report.text
+
+
+def test_pretty_printed_args_arrays_hide_short_flag_values(tmp_path):
+    token_value = "t" + "k" + "9"
+    password_value = "p" + "w" + "7"
+    path = tmp_path / "launch.json"
+    path.write_text(
+        json.dumps(
+            {"configurations": [{"args": ["--port", "8080", "--token", token_value, "--password", password_value]}]},
+            indent=2,
+        )
+    )
+    report = read_for_model(str(path))
+    assert token_value not in report.text and password_value not in report.text
+    assert '"8080"' in report.text

@@ -124,7 +124,7 @@ EXACT_TEXT_PATTERNS = (
     ("long flag", re.compile(r"(?<!\w)--?[A-Za-z][\w-]{2,}")),
     ("short flag", re.compile(r"(?<![\w-])-[A-Za-z](?![\w-])")),
     ("&&", re.compile(r"&&")),
-    ("quoted text", re.compile(r"\"[^\"]{2,}\"|“[^”]+”|‘[^’]{2,}’|(?<!\w)'[^']{3,}'(?!\w)|`[^`]+`")),
+    ("code in backticks", re.compile(r"`[^`]+`")),
     (
         "url or host",
         re.compile(r"https?://|www\.|\b\w[\w-]*\.\w{2,}/|\b[\w-]+\.(?:com|org|net|io|dev|app)\b", re.IGNORECASE),
@@ -166,8 +166,24 @@ def sentence_count(spoken: str) -> int:
     return len([s for s in re.split(r"(?<=[.?!])(?:\s+|$)", spoken.strip()) if s.strip()])
 
 
+QUOTED_TEXT = re.compile(r"\"([^\"]+)\"|“([^”]+)”|‘([^’]+)’|(?<!\w)'([^']+)'(?!\w)")
+CODE_LOOKING = re.compile(r"[/\\=:;|&$%@{}\[\]<>_]|(?:^|\s)-|\w\.\w")
+
+
+def looks_like_code(quoted: str) -> bool:
+    """A quoted string is exact text (command, path, code) rather than a label the user can read on screen or type
+    as a search term: it has a slash, a leading dash, one of = : ; | & $ % @ { } [ ] < >, a dot inside a word, an
+    underscore, or more than four words."""
+    return bool(CODE_LOOKING.search(quoted)) or len(quoted.split()) > 4
+
+
 def exact_text_found(spoken: str) -> list[str]:
     found: list[str] = []
+    for match in QUOTED_TEXT.finditer(spoken):
+        quoted = next(group for group in match.groups() if group is not None)
+        if looks_like_code(quoted):
+            found.append(f"quoted code: {match.group(0)!r}")
+            break
     for name, pattern in EXACT_TEXT_PATTERNS:
         match = pattern.search(spoken)
         if match:
@@ -239,7 +255,8 @@ def self_test() -> None:
     exact = [
         r"open C:\Users\me\code", "go to %APPDATA% now", "look in ~/projects", "it is at /etc/hosts",
         "open src/server/routes and look", "see config/app.json", "run it with --force", "add the -t option",
-        "use -C here", "type a && b", 'type "git status" there', "type “git status” there", "then ‘git status’ again",
+        "use -C here", "type a && b", 'type "git config --global user.name" there',
+        r"type “%APPDATA%\x” there", "then ‘ls -la’ again", "say “one two three four five” now", "type “a=b” there",
         "type `ls` there", "visit https://example.com now", "go to github.com and sign in", "open example.org/login",
         "that is id_ed25519 on disk", "edit config.json first", "the .ssh folder", "see the app.jsx file",
     ]  # fmt: skip
@@ -247,6 +264,7 @@ def self_test() -> None:
         "press control and k, then control and t", "turn on dark mode and make the font bigger",
         "it's a well-known tool, don't worry", "click the settings button in the corner", "you'll see it's easy",
         "choose a dark theme from the list", "use this and/or that", "open the start menu and type the name",
+        "search for “font size” in settings", 'tap "dark mode" then "font size"', "choose ‘Save As’ from the menu",
         "i can't see the terminal output - do you see the file?", "that takes 3-4 minutes, e.g. a short wait",
     ]  # fmt: skip
     for text in exact:

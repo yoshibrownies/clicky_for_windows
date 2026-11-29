@@ -130,12 +130,18 @@ task. A separate small window does, and it is also the home for copy/open/read b
   must not freeze Clicky)*. Text-only checks (scheme, allowlist, drive-absolute, network, short name, `?`) decide at
   once. Whether a local target exists, and whether it is a folder, is looked up by a few daemon worker threads owned by
   the panel (`_DiskCheckWorker`; daemon so a stuck stat never holds up quitting); results return through a queued
-  signal and land only if their token is still the row's newest check (a new reply, hiding, or closing forgets them).
-  Read rows show "checking…" with **Read** enabled until the answer, then as above; Open rows show "checking…" with
-  **Open** disabled. Pressing Read checks the text only (the reader re-checks everything in its own thread); pressing
-  Open on a local target re-checks it in the background and opens only if that answer is ok and still current; links
-  and Settings pages open at once. The runner is a constructor parameter (`run_in_background`) so tests can hold or
-  run checks synchronously.
+  signal and land only if their token is still the row's newest check. A new reply, hiding or closing forgets them all:
+  checks still queued never run, running ones land nowhere. Only (panel key, token, result) cross threads; callbacks
+  stay on the GUI thread, so no worker keeps the panel alive. A checker bug counts as "missing" (read) or "couldn't
+  check" (open) instead of leaving the row waiting.
+  Read rows show "checking…" with **Read** enabled until the answer, then as above; the status line under the path is
+  always reserved (blank once found), so rows keep their height. An 8.3 short name is refused on the text (Choose…
+  only), like Open rows and the reader. Open rows show "checking…" with **Open** disabled. Pressing Read checks the
+  text only (the reader re-checks everything in its own thread); pressing Open on a local target re-checks it in the
+  background and opens only if that answer is ok, still current and arrives within 5 s (else "took too long — try
+  again"); after 200 ms without an answer the row shows "checking…" (one-shot timer, so fast disks never flicker).
+  Links and Settings pages open at once. The runner is a constructor parameter (`run_in_background`) so tests can hold
+  or run checks synchronously.
 
 ### Tags and blocks the model writes (`clicky/tasks.py`, parsed with `visuals.find_tags`)
 All are stripped from speech like every other tag. Limits are per reply and must match the prompt (tested):

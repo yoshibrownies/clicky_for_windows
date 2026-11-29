@@ -536,3 +536,170 @@ def test_closing_drops_pending_checks_without_waiting(monkeypatch):
     assert time.monotonic() - started < 0.2
     release.set()
     pump(0.1)  # late results land nowhere and raise nothing
+
+
+# ----- review fixes: cancelling stale checks, failures, click feedback, references, layout, short names -----
+
+
+def test_a_new_reply_cancels_checks_still_queued_for_the_old_one(monkeypatch):
+    import threading
+
+    from clicky import task_panel
+
+    release = threading.Event()
+    dead_drive_calls = []
+
+    def check(path):
+        if str(path).lower().startswith("z:"):
+            dead_drive_calls.append(path)
+            release.wait(5.0)
+            return "found"
+        return "missing"
+
+    monkeypatch.setattr(task_panel, "check_read_target", check)
+    panel = TaskPanel()
+    try:
+        panel.set_actions(tuple(Action("read", f"z:\\{n}.json", f"z:\\{n}.json") for n in range(6)))
+        wait_until(lambda: len(dead_drive_calls) == task_panel.MAX_CHECK_THREADS)  # the rest are queued
+        panel.clear_loose()
+        panel.set_actions((Action("read", "c:\\nope\\x.json", "c:\\nope\\x.json"),))
+        pump(0.1)
+        assert panel.shown_texts().count("checking…") == 1
+        release.set()
+        wait_until(lambda: panel.button_rect(("choose", 0)) is not None)  # ran as soon as a worker freed
+        pump(0.1)
+        assert len(dead_drive_calls) == task_panel.MAX_CHECK_THREADS  # the queued old checks never ran
+    finally:
+        release.set()
+
+
+def test_a_check_that_raises_still_resolves_its_row(monkeypatch, tmp_path):
+    from clicky import task_panel
+
+    def broken(path):
+        raise RuntimeError("checker bug")
+
+    note = tmp_path / "n.txt"
+    note.write_text("x")
+    runner = HeldRunner()
+    panel = TaskPanel(run_in_background=runner, open_url=lambda url: True)
+    panel.set_actions((Action("read", str(note), str(note)), Action("open", "n", str(note))))
+    runner.release()
+    monkeypatch.setattr(task_panel, "check_read_target", broken)
+    monkeypatch.setattr(task_panel, "check_local_open_target", broken)
+    panel.set_actions((Action("read", str(note), str(note)), Action("open", "n", str(note))))
+    runner.release()
+    assert "not found" in panel.shown_texts() and panel.button_rect(("choose", 0)) is not None
+    assert "can't open: couldn't check" in panel.shown_texts()
+    monkeypatch.setattr(task_panel, "check_local_open_target", task_panel.check_local_open_target)
+    panel.press_action(1)
+    runner.release()
+    panel.press_action(1)  # the failed click doesn't block the next one
+    assert len(runner.jobs) == 1
+
+
+def test_a_slow_open_click_shows_checking_after_a_moment(tmp_path):
+    note = tmp_path / "n.txt"
+    note.write_text("x")
+    runner = HeldRunner()
+    opened = []
+    panel = TaskPanel(run_in_background=runner, open_url=lambda url: opened.append(url) or True)
+    panel.set_actions((Action("open", "n", str(note)),))
+    runner.release()
+    panel.press_action(0)
+    runner.release()  # a fast disk: no "checking…" flicker
+    pump(0.3)
+    assert "checking…" not in panel.shown_texts() and len(opened) == 1
+    panel.press_action(0)
+    assert "checking…" not in panel.shown_texts()
+    pump(0.3)  # still waiting after ~200 ms: say so
+    assert "checking…" in panel.shown_texts() and not panel.button_enabled(("action", 0))
+    runner.release()
+    assert "checking…" not in panel.shown_texts() and panel.button_enabled(("action", 0)) and len(opened) == 2
+    panel.press_close()
+    assert all(not timer.isActive() for timer in panel.timers())
+
+
+def test_an_open_click_answered_too_late_opens_nothing(monkeypatch, tmp_path):
+    from clicky import task_panel
+
+    monkeypatch.setattr(task_panel, "OPEN_CLICK_TIMEOUT_SECONDS", 0.1)
+    note = tmp_path / "n.txt"
+    note.write_text("x")
+    runner = HeldRunner()
+    opened = []
+    panel = TaskPanel(run_in_background=runner, open_url=lambda url: opened.append(url) or True)
+    panel.set_actions((Action("open", "n", str(note)),))
+    runner.release()
+    panel.press_action(0)
+    pump(0.2)
+    runner.release()
+    assert opened == [] and task_panel.TOO_SLOW_TEXT in panel.shown_texts()
+    assert panel.button_enabled(("action", 0))  # try again
+    panel.press_action(0)
+    runner.release()
+    assert len(opened) == 1 and task_panel.TOO_SLOW_TEXT not in panel.shown_texts()
+
+
+def test_the_worker_keeps_no_reference_to_the_panel():
+    import gc
+    import weakref
+
+    def checked_and_closed_panel() -> weakref.ref:
+        panel = TaskPanel()
+        panel.set_actions((Action("read", "c:\\nope\\x.json", "c:\\nope\\x.json"),))
+        wait_until(lambda: panel.button_rect(("choose", 0)) is not None)
+        panel.close()
+        return weakref.ref(panel)
+
+    reference = checked_and_closed_panel()
+    gc.collect()
+    QCoreApplication.processEvents()
+    assert reference() is None  # no idle worker thread (they wait up to 30 s) keeps it alive
+
+
+def test_a_result_for_a_deleted_panel_is_dropped_quietly(monkeypatch, caplog):
+    import threading
+
+    import shiboken6
+
+    from clicky import task_panel
+
+    release = threading.Event()
+    monkeypatch.setattr(task_panel, "check_read_target", lambda path: release.wait(5.0) and "found")
+    panel = TaskPanel()
+    panel.set_actions((Action("read", "z:\\x.json", "z:\\x.json"),))
+    holder = [panel]  # keep the Python wrapper while the C++ object goes
+    shiboken6.delete(panel)
+    with caplog.at_level("DEBUG", logger="clicky.task_panel"):
+        release.set()
+        pump(0.2)
+    assert "the panel is gone" in caplog.text and "ERROR" not in caplog.text
+    assert holder
+
+
+def test_read_rows_keep_their_height_when_the_check_lands(tmp_path):
+    note = tmp_path / "n.txt"
+    note.write_text("x")
+    for target in (str(note), "c:\\nope\\x.json"):
+        runner = HeldRunner()
+        panel = TaskPanel(run_in_background=runner)
+        panel.set_actions((Action("read", target, target),))
+        before = panel.height()
+        runner.release()
+        assert panel.height() == before, target
+        panel.press_close()
+
+
+def test_short_name_read_targets_are_refused_on_the_text():
+    runner = HeldRunner()
+    reads = []
+    panel = TaskPanel(run_in_background=runner, choose_file=lambda: "c:\\picked.json")
+    panel.read_requested.connect(reads.append)
+    panel.set_actions((Action("read", "C:\\PROGRA~1\\app\\x.json", "C:\\PROGRA~1\\app\\x.json"),))
+    assert runner.jobs == []  # never statted
+    assert panel.button_rect(("action", 0)) is None and panel.button_rect(("choose", 0)) is not None
+    assert any("8.3" in text for text in panel.shown_texts())
+    panel.press_action(0)
+    panel.press_choose(0)
+    assert reads == ["c:\\picked.json"]

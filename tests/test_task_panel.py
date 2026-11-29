@@ -74,8 +74,11 @@ def test_open_revalidates_at_click_time(tmp_path):
     opened = []
     panel = TaskPanel(open_url=lambda url: opened.append(url) or True)
     panel.set_actions((Action("open", "n", str(note)),))
+    wait_until(lambda: panel.button_enabled(("action", 0)))
     note.unlink()
     panel.press_action(0)
+    wait_until(lambda: not panel.button_enabled(("action", 0)))  # the click's re-check found it gone
+    pump(0.05)
     assert opened == []
 
 
@@ -326,3 +329,210 @@ def test_every_row_kind_paints(tmp_path, caplog):
         image = panel.grab().toImage()
     assert not image.isNull() and image.width() > 300
     assert "Painting the task panel failed" not in caplog.text
+
+
+# ----- the disk is touched only off the GUI thread -----
+
+
+class HeldRunner:
+    """A background runner that holds each check until the test releases it (on the GUI thread)."""
+
+    def __init__(self) -> None:
+        self.jobs: list = []
+
+    def __call__(self, work, done) -> None:
+        self.jobs.append((work, done))
+
+    def release(self, count: int | None = None) -> None:
+        jobs = self.jobs[:count] if count is not None else list(self.jobs)
+        del self.jobs[: len(jobs)]
+        for work, done in jobs:
+            done(work())
+
+
+def test_no_filesystem_call_on_the_gui_thread(tmp_path, monkeypatch):
+    import os
+    import pathlib
+    import threading
+
+    note = tmp_path / "n.txt"
+    note.write_text("x")
+    data = tmp_path / "d.json"
+    data.write_text("{}")
+    touches = []
+
+    def guard(original):
+        def checked(*args, **kwargs):
+            if threading.current_thread() is threading.main_thread():
+                touches.append(args)
+                raise OSError(f"filesystem touched on the GUI thread: {args!r}")
+            return original(*args, **kwargs)
+
+        return checked
+
+    reads, opened = [], []
+    panel = TaskPanel(
+        open_url=lambda url: opened.append(url.toLocalFile()) or True,
+        choose_file=lambda: str(data),
+        choose_folder=lambda: str(tmp_path),
+    )
+    panel.read_requested.connect(reads.append)
+    actions = (
+        Action("read", str(data), str(data)),
+        Action("read", "c:\\nope\\x.json", "c:\\nope\\x.json"),
+        Action("open", "n", str(note)),
+        Action("open", "folder", str(tmp_path)),
+    )
+    with monkeypatch.context() as patch:
+        for name in ("exists", "is_dir", "is_file", "stat", "lstat"):
+            patch.setattr(pathlib.Path, name, guard(getattr(pathlib.Path, name)))
+        for name in ("stat", "lstat", "listdir", "scandir"):
+            patch.setattr(os, name, guard(getattr(os, name)))
+        for name in ("exists", "isdir", "isfile"):
+            patch.setattr(os.path, name, guard(getattr(os.path, name)))
+        panel.set_actions(actions)
+        for index in range(4):
+            panel.press_action(index)
+            panel.press_choose(index)
+        wait_until(lambda: panel.button_enabled(("action", 2)) and panel.button_enabled(("action", 3)))
+        wait_until(lambda: panel.button_rect(("choose", 1)) is not None)
+        panel.grab()
+        for index in range(4):
+            panel.press_action(index)
+        wait_until(lambda: len(opened) >= 4)
+    assert touches == []
+    assert panel.button_rect(("choose", 0)) is None  # found: Read only
+    expected = [str(note), str(note), str(tmp_path), str(tmp_path)]
+    assert sorted(path.lower().replace("\\", "/") for path in opened) == sorted(
+        path.lower().replace("\\", "/") for path in expected
+    )
+    assert reads.count(str(data)) >= 2 and "c:\\nope\\x.json" in reads
+
+
+def test_rows_show_checking_until_the_background_result_arrives(tmp_path):
+    note = tmp_path / "n.txt"
+    note.write_text("x")
+    runner = HeldRunner()
+    reads = []
+    panel = TaskPanel(run_in_background=runner)
+    panel.read_requested.connect(reads.append)
+    panel.set_actions(
+        (
+            Action("open", "n", str(note)),
+            Action("read", str(note), str(note)),
+            Action("read", "c:\\nope\\x.json", "c:\\nope\\x.json"),
+        )
+    )
+    assert len(runner.jobs) == 3
+    assert not panel.button_enabled(("action", 0))  # Open waits for the check
+    assert panel.button_enabled(("action", 1)) and panel.button_enabled(("action", 2))  # Read straight away
+    assert panel.button_rect(("choose", 1)) is None and panel.button_rect(("choose", 2)) is None
+    assert panel.shown_texts().count("checking…") == 3
+    panel.press_action(2)  # reading a path still being checked is fine: read_for_model checks it itself
+    assert reads == ["c:\\nope\\x.json"]
+    runner.release()
+    assert panel.button_enabled(("action", 0))
+    assert panel.button_rect(("choose", 1)) is None
+    assert panel.button_rect(("choose", 2)) is not None and "not found" in panel.shown_texts()
+    assert "checking…" not in panel.shown_texts()
+
+
+def test_a_result_for_older_actions_is_ignored(tmp_path):
+    note = tmp_path / "n.txt"
+    note.write_text("x")
+    runner = HeldRunner()
+    panel = TaskPanel(run_in_background=runner)
+    panel.set_actions((Action("open", "n", str(note)), Action("read", str(note), str(note))))
+    panel.set_actions((Action("open", "gone", "c:\\nope\\x.txt"), Action("read", "c:\\nope\\y.txt", "c:\\nope\\y.txt")))
+    runner.release(2)  # the first reply's checks: both "found", but those rows are gone
+    assert not panel.button_enabled(("action", 0)) and panel.button_rect(("choose", 1)) is None
+    assert panel.shown_texts().count("checking…") == 2
+    runner.release()
+    assert not panel.button_enabled(("action", 0)) and panel.button_rect(("choose", 1)) is not None
+    assert "can't open: not found" in panel.shown_texts()
+
+
+def test_open_on_a_local_target_waits_for_the_background_recheck(tmp_path):
+    note = tmp_path / "n.txt"
+    note.write_text("x")
+    runner = HeldRunner()
+    opened = []
+    panel = TaskPanel(run_in_background=runner, open_url=lambda url: opened.append(url.toString()) or True)
+    panel.set_actions((Action("open", "n", str(note)), Action("open", "web", "https://example.com")))
+    runner.release()
+    panel.press_action(1)  # a link opens at once, no disk involved
+    assert opened == ["https://example.com"] and runner.jobs == []
+    panel.press_action(0)
+    panel.press_action(0)  # a second click while the first is being checked adds nothing
+    assert len(opened) == 1 and len(runner.jobs) == 1
+    runner.release()
+    assert len(opened) == 2 and opened[-1].lower().endswith("n.txt")
+    panel.press_action(0)
+    note.unlink()  # deleted after the click, before the check ran
+    runner.release()
+    assert len(opened) == 2 and not panel.button_enabled(("action", 0))
+    assert "can't open: not found" in panel.shown_texts()
+
+
+def test_an_open_check_landing_after_new_actions_opens_nothing(tmp_path):
+    note = tmp_path / "n.txt"
+    note.write_text("x")
+    runner = HeldRunner()
+    opened = []
+    panel = TaskPanel(run_in_background=runner, open_url=lambda url: opened.append(url) or True)
+    panel.set_actions((Action("open", "n", str(note)),))
+    runner.release()
+    panel.press_action(0)
+    panel.set_actions((Action("open", "n", str(note)),))  # a new reply while the click is being checked
+    runner.release()
+    assert opened == []
+    panel.press_action(0)
+    panel.clear_loose()  # hidden: a late result opens nothing either
+    runner.release()
+    assert opened == []
+
+
+def test_a_slow_drive_never_blocks_the_gui_thread(monkeypatch):
+    from clicky import task_panel
+
+    def slow_read_check(path):
+        time.sleep(1.0)
+        return "found"
+
+    def slow_open_check(path):
+        time.sleep(1.0)
+        return task_panel.OpenTarget(True, str(path), str(path), is_local=True)
+
+    monkeypatch.setattr(task_panel, "check_read_target", slow_read_check)
+    monkeypatch.setattr(task_panel, "check_local_open_target", slow_open_check)
+    opened = []
+    panel = TaskPanel(open_url=lambda url: opened.append(url) or True)
+    started = time.monotonic()
+    panel.set_actions((Action("read", "z:\\share\\x.json", "z:\\share\\x.json"), Action("open", "z", "z:\\share")))
+    panel.press_action(1)
+    assert time.monotonic() - started < 0.2
+    assert panel.shown_texts().count("checking…") == 2
+    wait_until(lambda: "checking…" not in panel.shown_texts(), timeout=5.0)
+    assert panel.button_enabled(("action", 1)) and panel.button_rect(("choose", 0)) is None
+    wait_until(lambda: len(opened) == 1, timeout=5.0)
+
+
+def test_closing_drops_pending_checks_without_waiting(monkeypatch):
+    import threading
+
+    from clicky import task_panel
+
+    release = threading.Event()
+
+    def stuck_check(path):
+        release.wait(5.0)
+        return "found"
+
+    monkeypatch.setattr(task_panel, "check_read_target", stuck_check)
+    panel = TaskPanel()
+    panel.set_actions(tuple(Action("read", f"z:\\{n}.json", f"z:\\{n}.json") for n in range(6)))
+    started = time.monotonic()
+    panel.close()
+    assert time.monotonic() - started < 0.2
+    release.set()
+    pump(0.1)  # late results land nowhere and raise nothing

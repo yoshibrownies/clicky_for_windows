@@ -5,6 +5,11 @@ Done / Repeat / Back, and one row per action from the newest reply that had any.
 can start, and only from a click: copying, opening and asking to read happen inside the `press_*` methods, which the
 mouse handlers call, and an Open target is checked again at click time.
 
+The GUI thread never touches the disk (a slow or disconnected drive would freeze Clicky): every check that needs
+only the text runs at once, and the rest (does it exist, is it a folder) runs in a background worker. Results come
+back through a queued Qt signal, each tagged with a token, and land only if that token is still the row's newest
+check, so a result for an older reply, or for a row that was rebuilt or hidden, is dropped.
+
 Like the follow-up chips it takes clicks but never keyboard focus, is excluded from screen capture and docks at the
 bottom-right of the screen under the cursor, growing upward. Drag it by its title bar; the x closes it. Its only
 timers are one-shot: the "Copied" flash and the hide after a finished task or for loose actions.
@@ -12,12 +17,15 @@ timers are one-shot: the "Copied" flash and the hide after a finished task or fo
 
 from __future__ import annotations
 
+import collections
 import logging
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
+from typing import Any
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -36,9 +44,10 @@ from clicky.actions import (
     COPY_HOW_WORDS,
     Action,
     OpenTarget,
+    check_local_open_target,
     expand_user_path,
     looks_like_network_path,
-    resolve_open_target,
+    resolve_open_target_text,
     safe_local_path,
 )
 from clicky.fonts import mono_font, ui_font
@@ -78,6 +87,12 @@ DEFAULT_FINISHED_LINGER_SECONDS = 20.0
 NO_TASK_TITLE = "clicky's buttons"
 STEP_COMMANDS = ("done", "repeat", "back")
 STEP_BUTTON_LABELS = {"done": "Done", "repeat": "Repeat", "back": "Back"}
+CHECKING_TEXT = "checking…"
+MAX_CHECK_THREADS = 3  # one stuck on a dead drive leaves others for the rest
+CHECK_THREAD_IDLE_SECONDS = 30.0  # an idle worker thread ends after this
+
+# run_in_background(work, done): run `work()` off the GUI thread, then `done(result)` on the GUI thread.
+BackgroundRunner = Callable[[Callable[[], Any], Callable[[Any], None]], None]
 
 PAPER_COLOR = QColor(238, 243, 238)
 TITLE_BAR_COLOR = QColor(213, 224, 214)
@@ -142,20 +157,99 @@ def _default_choose_folder() -> str | None:
     return QFileDialog.getExistingDirectory(None, "Choose a folder for Clicky to read") or None
 
 
-def read_target_state(target: str) -> str:
-    """ "choose" for `?`; "network" (UNC, `\\??\\`, device paths) or "unsafe" (relative, drive-relative) decided on
-    the text and never touched; else "found" or "missing" for a drive-absolute path."""
+def read_target_text_state(target: str) -> tuple[str, Path | None]:
+    """Decided on the text alone, never touching the disk: ("choose", None) for `?`; ("network", None) for UNC,
+    `\\??\\` and device paths; ("unsafe", None) for relative and drive-relative ones; else ("local", path) for a
+    drive-absolute path whose existence `check_read_target` looks up off the GUI thread."""
     text = target.strip()
     if text == CHOOSE_TARGET:
-        return "choose"
+        return "choose", None
     path = safe_local_path(text)  # before any disk access: a tag alone must never reach a network share
     if path is None:
         network = looks_like_network_path(text) or looks_like_network_path(expand_user_path(text))
-        return "network" if network else "unsafe"
+        return ("network" if network else "unsafe"), None
+    return "local", path
+
+
+def check_read_target(path: Path) -> str:
+    """ "found" or "missing". Can block on a slow or disconnected drive: background worker only."""
     try:
         return "found" if path.exists() else "missing"
     except (OSError, ValueError):
         return "missing"
+
+
+class _ResultRelay(QObject):
+    """Lives on the GUI thread for the whole run; a worker emits `ready`, and the queued connection calls the
+    callback on the GUI thread. Never deleted, so a worker that finishes late always emits to a live object."""
+
+    ready = Signal(object, object)  # callback, result
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.ready.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
+
+    def _deliver(self, callback: object, result: object) -> None:
+        try:
+            callback(result)  # type: ignore[operator]
+        except RuntimeError:
+            pass  # the panel was deleted while its check ran
+        except Exception:
+            logger.exception("Handling a task panel check failed")
+
+
+_relay: _ResultRelay | None = None
+
+
+def _result_relay() -> _ResultRelay:
+    """The one relay, made on first use (always from the GUI thread: a TaskPanel's constructor)."""
+    global _relay
+    if _relay is None:
+        _relay = _ResultRelay()
+    return _relay
+
+
+class _DiskCheckWorker:
+    """Up to MAX_CHECK_THREADS daemon threads run queued disk checks in order. Daemon threads, not a
+    ThreadPoolExecutor: Python joins executor threads at exit, so a stat stuck on a dead network drive would hold up
+    quitting. `cancel_pending` drops checks not yet started and never waits for a running one."""
+
+    def __init__(self, max_threads: int = MAX_CHECK_THREADS) -> None:
+        self._max_threads = max_threads
+        self._lock = threading.Lock()
+        self._wake = threading.Condition(self._lock)
+        self._jobs: collections.deque[Callable[[], None]] = collections.deque()
+        self._threads = 0
+        self._idle = 0
+
+    def submit(self, job: Callable[[], None]) -> None:
+        with self._lock:
+            self._jobs.append(job)
+            if self._idle:
+                self._wake.notify()
+            if len(self._jobs) > self._idle and self._threads < self._max_threads:
+                self._threads += 1
+                threading.Thread(target=self._run, name="clicky-task-panel-check", daemon=True).start()
+
+    def cancel_pending(self) -> None:
+        with self._lock:
+            self._jobs.clear()
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                while not self._jobs:
+                    self._idle += 1
+                    woken = self._wake.wait(CHECK_THREAD_IDLE_SECONDS)
+                    self._idle -= 1
+                    if not woken and not self._jobs:
+                        self._threads -= 1
+                        return
+                job = self._jobs.popleft()
+            try:
+                job()
+            except Exception:
+                logger.exception("A task panel disk check failed")
 
 
 class TaskPanel(QWidget):
@@ -174,6 +268,7 @@ class TaskPanel(QWidget):
         choose_folder: Callable[[], str | None] | None = None,
         loose_hide_seconds: float = DEFAULT_LOOSE_HIDE_SECONDS,
         finished_linger_seconds: float = DEFAULT_FINISHED_LINGER_SECONDS,
+        run_in_background: BackgroundRunner | None = None,
     ) -> None:
         super().__init__(None)
         self.setWindowFlags(
@@ -194,11 +289,21 @@ class TaskPanel(QWidget):
         self._choose_folder = choose_folder or _default_choose_folder
         self._loose_hide_seconds = loose_hide_seconds
         self._finished_linger_seconds = finished_linger_seconds
+        self._worker: _DiskCheckWorker | None = None
+        if run_in_background is None:
+            self._worker = _DiskCheckWorker()
+            _result_relay()  # made here, on the GUI thread, before any worker can need it
+            run_in_background = self._run_on_worker
+        self._run_in_background = run_in_background
 
         self._task: TaskState | None = None
         self._actions: tuple[Action, ...] = ()
-        self._open_targets: dict[int, OpenTarget] = {}
-        self._read_states: dict[int, str] = {}
+        self._open_targets: dict[int, OpenTarget] = {}  # rows whose Open is decided
+        self._open_checking: set[int] = set()  # local Open rows waiting for their disk check
+        self._read_states: dict[int, str] = {}  # choose | network | unsafe | checking | found | missing
+        self._next_check_token = 0
+        self._latest_check: dict[int, int] = {}  # row -> token of its newest background check
+        self._open_click_checks: dict[int, int] = {}  # row -> token of the Open click being re-checked
         self._copied_index: int | None = None
 
         self._title = NO_TASK_TITLE
@@ -270,16 +375,30 @@ class TaskPanel(QWidget):
         self._actions = actions
         self._copied_index = None
         self._flash_timer.stop()
-        self._open_targets = {
-            index: resolve_open_target(action.payload) for index, action in enumerate(actions) if action.kind == "open"
-        }
-        self._read_states = {
-            index: read_target_state(action.payload) for index, action in enumerate(actions) if action.kind == "read"
-        }
+        self._forget_checks()  # results for the old rows land nowhere
+        self._open_targets, self._open_checking, self._read_states = {}, set(), {}
+        disk_checks: list[tuple[int, Callable[[], Any], Callable[[int, int, Any], None]]] = []
+        for index, action in enumerate(actions):
+            if action.kind == "open":
+                decided = resolve_open_target_text(action.payload)  # text only
+                if isinstance(decided, OpenTarget):
+                    self._open_targets[index] = decided
+                else:
+                    self._open_checking.add(index)
+                    disk_checks.append(
+                        (index, lambda path=decided: check_local_open_target(path), self._on_open_checked)
+                    )
+            elif action.kind == "read":
+                state, path = read_target_text_state(action.payload)  # text only
+                self._read_states[index] = "checking" if path is not None else state
+                if path is not None:
+                    disk_checks.append((index, lambda path=path: check_read_target(path), self._on_read_checked))
         self._scroll = 0.0
         if not self.has_task():
             self._schedule_hide(self._loose_hide_seconds)
         self._refresh()
+        for index, work, on_result in disk_checks:
+            self._run_check(self._new_check_token(index), index, work, on_result)
 
     def clear_loose(self) -> None:
         """Clear screen (Esc / tray): hide and drop the actions, unless a task is in progress (that stays)."""
@@ -311,22 +430,20 @@ class TaskPanel(QWidget):
             self._flash_timer.start(int(COPIED_FLASH_SECONDS * 1000))
             self._refresh_layout()
         elif action.kind == "open":
-            target = resolve_open_target(action.payload)  # again: it may have changed since the reply
-            if target != self._open_targets.get(index):
-                self._open_targets[index] = target
-                self._refresh_layout()
-            if not target.ok:
-                logger.info("Not opening %r: %s", action.payload, target.reason)
+            # Checked again: it may have changed since the reply. The text part now, the disk part in the background.
+            decided = resolve_open_target_text(action.payload)
+            if isinstance(decided, OpenTarget):
+                self._set_open_target(index, decided)
+                self._open_if_ok(action, decided)
                 return
-            url = QUrl.fromLocalFile(target.url) if target.is_local else QUrl(target.url)
-            try:
-                if not self._open_url(url):
-                    logger.warning("Windows couldn't open %s", target.display)
-            except Exception:
-                logger.exception("Opening %s failed", target.display)
+            if index in self._open_click_checks:
+                return  # this row's last click is still being checked
+            token = self._new_check_token(index)
+            self._open_click_checks[index] = token  # before running: a synchronous runner delivers at once
+            self._run_check(token, index, lambda path=decided: check_local_open_target(path), self._on_open_checked)
         elif action.kind == "read":
-            state = self._fresh_read_state(index)
-            if state in ("found", "missing"):
+            # No disk access here: the reader checks everything again in its own worker thread.
+            if read_target_text_state(action.payload)[0] == "local":
                 self.read_requested.emit(action.payload)
 
     def press_choose(self, index: int) -> None:
@@ -334,8 +451,8 @@ class TaskPanel(QWidget):
         if not 0 <= index < len(self._actions) or self._actions[index].kind != "read":
             return
         action = self._actions[index]
-        state = self._fresh_read_state(index)
-        if state == "found":
+        state, _ = read_target_text_state(action.payload)
+        if state == "local" and self._read_states.get(index) == "found":
             return
         looks_like_file = False
         if state != "choose":
@@ -382,6 +499,10 @@ class TaskPanel(QWidget):
             CLOSE_BUTTON_SIZE,
         )
 
+    def shown_texts(self) -> list[str]:
+        """Every line of text the panel draws now (after eliding), top to bottom."""
+        return [text.text for text in self._texts]
+
     def max_scroll(self) -> float:
         return self._max_scroll
 
@@ -415,7 +536,9 @@ class TaskPanel(QWidget):
         self._task = None
         self._actions = ()
         self._open_targets = {}
+        self._open_checking = set()
         self._read_states = {}
+        self._forget_checks()  # a late result neither redraws nor opens anything
         self._copied_index = None
         self._scroll = 0.0
         self._pressed = None
@@ -427,12 +550,73 @@ class TaskPanel(QWidget):
         if self.isVisible():
             self.hide()
 
-    def _fresh_read_state(self, index: int) -> str:
-        state = read_target_state(self._actions[index].payload)
-        if state != self._read_states.get(index):
-            self._read_states[index] = state
+    # ----- background disk checks (results arrive on the GUI thread) -----
+
+    def _run_on_worker(self, work: Callable[[], Any], done: Callable[[Any], None]) -> None:
+        """The default runner: `work` on a worker thread, `done(result)` back on the GUI thread through the relay's
+        queued signal. The worker touches no Qt object except to emit that signal."""
+        relay = _result_relay()
+
+        def job() -> None:
+            result = work()
+            relay.ready.emit(done, result)
+
+        if self._worker is not None:
+            self._worker.submit(job)
+
+    def _new_check_token(self, index: int) -> int:
+        self._next_check_token += 1
+        self._latest_check[index] = self._next_check_token
+        return self._next_check_token
+
+    def _run_check(
+        self, token: int, index: int, work: Callable[[], Any], on_result: Callable[[int, int, Any], None]
+    ) -> None:
+        self._run_in_background(work, lambda result: on_result(token, index, result))
+
+    def _is_current(self, token: int, index: int) -> bool:
+        """A result counts only while it answers this row's newest check (new replies and hiding forget them all)."""
+        if self._latest_check.get(index) != token:
+            return False
+        del self._latest_check[index]
+        return True
+
+    def _forget_checks(self) -> None:
+        self._latest_check.clear()
+        self._open_click_checks.clear()
+
+    def _on_read_checked(self, token: int, index: int, state: str) -> None:
+        if not self._is_current(token, index) or self._read_states.get(index) == state:
+            return
+        self._read_states[index] = state
+        self._refresh_layout()
+
+    def _on_open_checked(self, token: int, index: int, target: OpenTarget) -> None:
+        if not self._is_current(token, index):
+            return
+        clicked = self._open_click_checks.get(index) == token
+        if clicked:
+            del self._open_click_checks[index]
+        self._set_open_target(index, target)
+        if clicked:
+            self._open_if_ok(self._actions[index], target)
+
+    def _set_open_target(self, index: int, target: OpenTarget) -> None:
+        if index in self._open_checking or self._open_targets.get(index) != target:
+            self._open_checking.discard(index)
+            self._open_targets[index] = target
             self._refresh_layout()
-        return state
+
+    def _open_if_ok(self, action: Action, target: OpenTarget) -> None:
+        if not target.ok:
+            logger.info("Not opening %r: %s", action.payload, target.reason)
+            return
+        url = QUrl.fromLocalFile(target.url) if target.is_local else QUrl(target.url)
+        try:
+            if not self._open_url(url):
+                logger.warning("Windows couldn't open %s", target.display)
+        except Exception:
+            logger.exception("Opening %s failed", target.display)
 
     def _refresh(self) -> None:
         if self._task is None and not self._actions:
@@ -594,9 +778,9 @@ class TaskPanel(QWidget):
             return [(("action", index), "Open", bool(target and target.ok), ("Open",))]
         state = self._read_states.get(index, "missing")
         buttons: list[tuple[ButtonKey, str, bool, tuple[str, ...]]] = []
-        if state in ("found", "missing"):
+        if state in ("checking", "found", "missing"):  # reading a missing file sends the not-found report
             buttons.append((("action", index), "Read", True, ("Read",)))
-        if state != "found":
+        if state not in ("checking", "found"):
             buttons.append((("choose", index), "Choose…", True, ("Choose…",)))
         return buttons
 
@@ -607,7 +791,9 @@ class TaskPanel(QWidget):
             return f"copy · {action.label}", Qt.TextElideMode.ElideRight, [(how, SOFT_INK_COLOR)]
         if action.kind == "open":
             target = self._open_targets.get(index)
-            if target is not None and target.ok:
+            if index in self._open_checking:
+                note = (CHECKING_TEXT, GREY_COLOR)
+            elif target is not None and target.ok:
                 note = (target.display, SOFT_INK_COLOR)
             else:
                 note = (f"can't open: {target.reason if target else 'not checked'}", GREY_COLOR)
@@ -619,6 +805,7 @@ class TaskPanel(QWidget):
         name = PureWindowsPath(action.payload.strip().strip("\"'")).name or action.payload
         notes = [(action.payload, SOFT_INK_COLOR)]
         notes += {
+            "checking": [(CHECKING_TEXT, GREY_COLOR)],
             "missing": [("not found", GREY_COLOR)],
             "network": [("a network path: Clicky won't read it", GREY_COLOR)],
             "unsafe": [("not a full path (C:\\...): Clicky won't read it", GREY_COLOR)],
@@ -638,7 +825,7 @@ class TaskPanel(QWidget):
             x += button_width + BUTTON_GAP
         header, elide, notes = self._row_header_and_notes(index, action)
         header = self._metrics["header"].elidedText(header, elide, header_width)
-        disabled_open = action.kind == "open" and not buttons[0][2]
+        disabled_open = action.kind == "open" and not buttons[0][2] and index not in self._open_checking
         header_color = GREY_COLOR if disabled_open else INK_COLOR
         self._texts.append(_Text(QRectF(left, y, header_width, BUTTON_HEIGHT), header, "header", header_color, True))
         y += BUTTON_HEIGHT + 1
@@ -786,6 +973,13 @@ class TaskPanel(QWidget):
         if self._hide_when_left:
             self._hide_when_left = False
             self._hide_timer.start(int(min(LEAVE_GRACE_SECONDS, self._pending_hide_seconds) * 1000))
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        """Drop checks not yet started and forget running ones; never wait on a stat stuck on a dead drive."""
+        if self._worker is not None:
+            self._worker.cancel_pending()
+        self._forget_checks()
+        super().closeEvent(event)
 
     # ----- area reporting -----
 

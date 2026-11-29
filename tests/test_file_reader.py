@@ -275,3 +275,21 @@ def test_pretty_printed_args_arrays_hide_short_flag_values(tmp_path):
     report = read_for_model(str(path))
     assert token_value not in report.text and password_value not in report.text
     assert '"8080"' in report.text
+
+
+def test_value_checks_skip_short_names_without_touching_them(monkeypatch):
+    import pathlib
+
+    from clicky.file_reader import _check_values
+
+    def touched(*args, **kwargs):
+        raise AssertionError(f"filesystem touched: {args!r}")
+
+    with monkeypatch.context() as patch:  # scoped, so pytest can still report a failure
+        for name in ("exists", "is_dir", "is_file", "stat"):
+            patch.setattr(pathlib.Path, name, touched)
+        try:
+            lines = _check_values({"path": "C:\\PROGRA~1\\app\\x.exe"})
+        except AssertionError as error:
+            lines = [str(error)]
+    assert lines == ['path "C:\\PROGRA~1\\app\\x.exe": short name, not checked']

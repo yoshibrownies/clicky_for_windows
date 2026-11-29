@@ -215,6 +215,9 @@ def _check_values(parsed: object) -> list[str]:
                     f'path "{stripped}": ' + ("network path" if network else "not a full path") + ", not checked"
                 )
                 continue
+            if has_short_name_component(expanded):  # may stand for a refused long name: not even statted
+                lines.append(f'path "{stripped}": short name, not checked')
+                continue
             try:
                 exists = expanded.exists()
             except (OSError, ValueError):

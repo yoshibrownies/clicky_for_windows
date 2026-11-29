@@ -248,7 +248,17 @@ def _refuse(reason: str) -> OpenTarget:
 
 
 def resolve_open_target(target: str) -> OpenTarget:
-    """Decide whether a target may be opened: web links, Windows Settings pages, existing folders and text files."""
+    """Decide whether a target may be opened: web links, Windows Settings pages, existing folders and text files.
+    Touches the disk for a local target, so the GUI thread uses `resolve_open_target_text` and runs
+    `check_local_open_target` in a worker."""
+    decided = resolve_open_target_text(target)
+    return decided if isinstance(decided, OpenTarget) else check_local_open_target(decided)
+
+
+def resolve_open_target_text(target: str) -> OpenTarget | Path:
+    """Every check that needs only the text (scheme, allowlist, drive-absolute, network, short name): the final
+    answer for links, Settings pages and refusals, or the drive-absolute local path whose existence and type
+    `check_local_open_target` still has to look up on disk. Never touches the disk."""
     text = target.strip().strip("\"'").strip()
     if not text or len(text) > MAX_ACTION_TARGET or any(ord(character) < 32 for character in text):
         return _refuse("not a usable target")
@@ -275,24 +285,26 @@ def resolve_open_target(target: str) -> OpenTarget:
         return OpenTarget(True, "ms-settings:" + page, f"Windows Settings: {page}")
     if _SCHEME_PATTERN.match(text):
         return _refuse("that kind of link isn't opened")
-    return _resolve_local(text)
-
-
-def _resolve_local(text: str) -> OpenTarget:
-    path = safe_local_path(text)  # decided on the text: nothing below runs for UNC, \??\ or relative paths
+    path = safe_local_path(text)  # decided on the text: no disk call ever happens for UNC, \??\ or relative paths
     if path is None:
         if looks_like_network_path(text) or looks_like_network_path(expand_user_path(text)):
             return _refuse("network paths aren't opened")
         return _refuse("only full paths that start with a drive letter are opened")
     if has_short_name_component(path):
         return _refuse(SHORT_NAME_REASON)
+    return path
+
+
+def check_local_open_target(path: Path) -> OpenTarget:
+    """The disk part for a path `resolve_open_target_text` passed: an existing folder, or an existing plain text
+    file. Can block on a slow or disconnected drive, so never call it on the GUI thread."""
     expanded = str(path)
     try:
         if path.is_dir():
             return OpenTarget(True, expanded, expanded, is_local=True)
         if not path.is_file():
             return _refuse("not found")
-    except OSError:
+    except (OSError, ValueError):
         return _refuse("not found")
     name = path.name.lower()
     is_dotfile = name in _OPENABLE_DOTFILES

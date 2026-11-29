@@ -53,6 +53,8 @@ Open `.env` and set `CLICKY_WORKER_URL` to your Worker URL. That's the only requ
 ```bash
 .venv\Scripts\python scripts\download_kokoro.py
 ```
+Run it in a normal terminal. A terminal inside the Claude desktop app (a packaged app) saves new AppData files in that
+app's private copy instead; Clicky still finds them there, but they go if that app is reset or uninstalled.
 Kokoro runs on your CPU: free, no monthly limit, works offline. Pick another voice with `CLICKY_KOKORO_VOICE`
 (e.g. `am_michael`, `bf_emma`). To use ElevenLabs instead (uses its monthly credits), set `CLICKY_VOICE=elevenlabs`.
 If the chosen voice can't speak, Windows' own voice says the answer.
@@ -157,7 +159,7 @@ websockets code against a fake Worker and a fake AssemblyAI (`tests/test_end_to_
 
 ## Troubleshooting
 - **Logs:** `%LOCALAPPDATA%\Clicky\clicky.log`
-- **It speaks with the robotic Windows voice:** the Kokoro model isn't downloaded (run `scripts\download_kokoro.py`)
+- **It speaks with the robotic Windows voice:** the Kokoro model isn't downloaded (run `scripts\download_kokoro.py` in a normal terminal)
   or `CLICKY_KOKORO_VOICE` isn't a Kokoro voice name. The log says which.
 - **"Couldn't reach the Clicky Worker":** check `CLICKY_WORKER_URL`, and that `npx wrangler deploy` succeeded.
 - **401 / invalid key errors:** re-run the matching `npx wrangler secret put …` and redeploy.

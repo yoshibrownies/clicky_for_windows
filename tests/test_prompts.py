@@ -439,6 +439,31 @@ def test_prompt_explains_the_task_note_file_reports_and_panel_buttons():
         assert phrase in lowered, phrase
 
 
+def test_card_followup_and_step_rules_state_the_guided_task_exception():
+    lines = COMPANION_SYSTEM_PROMPT.lower().splitlines()
+    card_header = next(line for line in lines if line.startswith("your lesson card"))
+    followup = next(line for line in lines if line.startswith("- [followup:"))
+    step = next(line for line in lines if line.startswith("- [step:"))
+    for rule in (card_header, followup, step):
+        assert "guided task" in rule, rule[:40]
+    assert "[plan]" in step and "no steps" in step
+
+
+def test_task_section_covers_back_shell_panel_and_paths():
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    section = lowered[lowered.index("helping the user do things:") : lowered.index("animations (they play")]
+    for phrase in (
+        "give it again with its [check]",  # step_back clears the check, so the model must resend it
+        "windows powershell if you can't tell",
+        "the task panel is hidden from your screenshots",
+        "tags at the start, as always",
+        "%localappdata%",
+        "open only things that already exist",
+        "ask to read its folder first ([read:?] or its full path)",
+    ):
+        assert phrase in section, phrase
+
+
 def test_task_examples_stay_general():
     lowered = COMPANION_SYSTEM_PROMPT.lower()
     for word in ("mcp", "model context protocol", "claude_desktop", "claude desktop"):

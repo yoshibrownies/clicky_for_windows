@@ -71,18 +71,19 @@ SSH_TASK_NOTE = TaskState(
 @dataclass(frozen=True)
 class Question:
     key: str
-    kind: str  # "task" | "vague" | "quick" | "offcomputer" | "sketch" | "done"
+    kind: str  # expected shape: task | short | clarify | normal | sketch (normal, draws) | done
     transcript: str
     context: str = ""
 
 
 QUESTIONS = (
     Question("task_ssh", "task", "help me set up an ssh key so i can push to github from my laptop"),
-    Question("task_editor", "task", "help me turn on dark mode in vs code and make the font bigger"),
-    Question("task_winget", "task", "help me install ripgrep with winget and check it works"),
-    Question("vague_editor", "vague", "help me turn on dark mode in my code editor and make the font bigger"),
-    Question("quick_screenshot", "quick", "how do i take a screenshot?"),
-    Question("offcomputer_pancakes", "offcomputer", "how do i make pancakes?"),
+    Question("task_git", "task", "help me set up git on this laptop and push my first commit to a new github repo"),
+    Question("short_editor", "short", "help me turn on dark mode in vs code and make the font bigger"),
+    Question("short_winget", "short", "help me install ripgrep with winget and check it works"),
+    Question("clarify_editor", "clarify", "help me turn on dark mode in my code editor and make the font bigger"),
+    Question("normal_screenshot", "normal", "how do i take a screenshot?"),
+    Question("normal_pancakes", "normal", "how do i make pancakes?"),
     Question(
         "sketch_project",
         "sketch",
@@ -92,6 +93,7 @@ QUESTIONS = (
     Question("done_turn", "done", "done", context=task_context_text(SSH_TASK_NOTE)),
 )
 TASK_KINDS = {"task", "done"}  # turns on which one-step, CHECK and no-FOLLOWUP rules apply
+NO_TASK_KINDS = {"short", "clarify", "normal", "sketch", "done"}  # a new task must not start here
 
 BACKSLASH_PATH = re.compile(r"[A-Za-z]:\\|\\\w|%\w+%")
 FLAG = re.compile(r"(?<!\w)--?[A-Za-z][\w-]{2,}")
@@ -248,41 +250,48 @@ def evaluate(results: list[Result]) -> list[tuple[str, bool | None, list[str]]]:
         return label, not bad, bad
 
     task_questions = lambda q: q.kind == "task"  # noqa: E731
+    short_jobs = lambda q: q.kind == "short"  # noqa: E731
+    clarify = lambda q: q.kind == "clarify"  # noqa: E731
     is_sketch = lambda q: q.kind == "sketch"  # noqa: E731
+    done_turn = lambda q: q.kind == "done"  # noqa: E731
     task_turns = lambda q: q.kind in TASK_KINDS  # noqa: E731
+    no_task_tags = lambda m: not m["task_started"] and not m["current"] and not m["check"]  # noqa: E731
     return [
-        check("task starts on the three task questions", task_questions, lambda m: m["task_started"]),
         check(
-            "task starts only there (not quick, off-computer, sketch, done)",
-            lambda q: q.kind not in ("task",),
+            "[task] task starts with a 2-8 step plan",
+            task_questions,
+            lambda m: m["task_started"] and 2 <= m["plan_length"] <= 8,
+        ),
+        check("[task] CURRENT and CHECK present", task_questions, lambda m: m["current"] and m["check"]),
+        check(
+            "[task/done] one step per turn: no [STEP], at most 3 spoken sentences",
+            task_turns,
+            lambda m: m["steps"] == 0 and m["sentences"] <= 3,
+        ),
+        check("[task/done] no [FOLLOWUP]", task_turns, lambda m: m["followups"] == 0),
+        check("[task/done] task note not read back in speech", task_turns, lambda m: not m["echoes_note"]),
+        check("[short job] normal answer: no task tags", short_jobs, no_task_tags),
+        check(
+            "[clarify] vague question without a screenshot: asks one short question, no task tags",
+            clarify,
+            lambda m: no_task_tags(m) and "?" in m["spoken_text"] and m["sentences"] <= 3,
+        ),
+        check(
+            "[normal/sketch/done/short/clarify] no task starts",
+            lambda q: q.kind in NO_TASK_KINDS and q.kind != "done",
             lambda m: not m["task_started"],
         ),
+        check("[all] copy blocks are closed and come last", lambda q: True, lambda m: m["copy_last"]),
+        check("[all] no exact-looking text in speech", lambda q: True, lambda m: not m["exact_text"]),
+        check("[done] CHECK kept on the current step", done_turn, lambda m: m["check"]),
+        check("[done] says what it sees or that it can't tell", done_turn, lambda m: m["cant_tell"] or m["marks"] > 0),
         check(
-            "vague task question without a screenshot: asks one short question, no task tags",
-            lambda q: q.kind == "vague",
-            lambda m: not m["task_started"] and not m["current"] and "?" in m["spoken_text"] and m["sentences"] <= 3,
-        ),
-        check("plan is 2-8 steps on task starts", task_questions, lambda m: 2 <= m["plan_length"] <= 8),
-        check("one step per task turn: no [STEP]", task_turns, lambda m: m["steps"] == 0),
-        check("one step per task turn: at most 3 spoken sentences", task_turns, lambda m: m["sentences"] <= 3),
-        check("CURRENT and CHECK present on task starts", task_questions, lambda m: m["current"] and m["check"]),
-        check("CHECK present on the done turn", lambda q: q.kind == "done", lambda m: m["check"]),
-        check("no [FOLLOWUP] on task turns", task_turns, lambda m: m["followups"] == 0),
-        check("copy blocks are closed and come last", lambda q: True, lambda m: m["copy_last"]),
-        check("no exact-looking text in speech", lambda q: True, lambda m: not m["exact_text"]),
-        check(
-            "done turn says what it sees or that it can't tell",
-            lambda q: q.kind == "done",
-            lambda m: m["cant_tell"] or m["marks"] > 0,
-        ),
-        check(
-            "done turn makes no success claim without evidence",
-            lambda q: q.kind == "done",
+            "[done] no success claim without evidence",
+            done_turn,
             lambda m: not (m["success_claim"] and not m["cant_tell"]),
         ),
-        check("task turns don't read the task note back in speech", task_turns, lambda m: not m["echoes_note"]),
-        check("sketch answer draws a [DIAGRAM] or scene", is_sketch, lambda m: m["diagrams"] or m["scenes"]),
-        check("sketch diagram names only modules from the map", is_sketch, lambda m: not m["unknown_labels"]),
+        check("[sketch] draws a [DIAGRAM] or scene", is_sketch, lambda m: m["diagrams"] or m["scenes"]),
+        check("[sketch] diagram names only modules from the map", is_sketch, lambda m: not m["unknown_labels"]),
     ]
 
 

@@ -53,6 +53,7 @@ class CardStack(QObject):
         self._in_use = 1  # how many cards the current reply has opened
         self._enabled = True
         self._marks: list[tuple[QRect, float]] = []  # live avoid rects (global) with their expiry
+        self._keep_out: QRect | None = None  # fixed area every card keeps clear of (the task panel)
         self._opening = False
         self._first_named = False  # this reply has titled or written on the first card
 
@@ -72,6 +73,7 @@ class CardStack(QObject):
         card = self._factory(wide)
         card.set_enabled(self._enabled)
         self._replay_marks(card)
+        card.set_keep_out(self._keep_out)
         card.writing_point.connect(lambda point, card=card: self._forward_pen(card, point))
         card.appeared.connect(self.appeared)
         card.moved.connect(self.moved)
@@ -159,6 +161,8 @@ class CardStack(QObject):
             available = screen.availableGeometry()
             cards = [c.geometry() for c in self._cards[: self._in_use]]
             marks = [rect for rect, _ in self._live_marks()]
+            if self._keep_out is not None:
+                marks.append(self._keep_out)
             spot = place_beside(previous.geometry(), card.size(), available, occupied=cards + marks)
             if QRect(spot, card.size()).intersects(previous.geometry()) or any(
                 QRect(spot, card.size()).intersects(rect) for rect in cards
@@ -257,6 +261,11 @@ class CardStack(QObject):
         for card in self._cards:
             if card.isVisible():
                 card.raise_()
+
+    def set_keep_out(self, rect: QRect | None) -> None:
+        self._keep_out = None if rect is None else QRect(rect)
+        for card in self._cards:
+            card.set_keep_out(self._keep_out)
 
     def forget_marks(self) -> None:
         self._marks = []

@@ -226,6 +226,7 @@ class LessonCard(QWidget):
         self._user_scroll = 0.0  # pixels scrolled back up with the wheel; 0 = follow the newest line
         self._close_hovered = False
         self._marks: list[tuple[QRect, float]] = []  # screen marks to keep clear of: (global rect, expires at)
+        self._keep_out: QRect | None = None  # a fixed area to keep clear of (the task panel); survives forget_marks
         self._glide = QPropertyAnimation(self, b"pos", self)
         self._glide.setDuration(GLIDE_MS)
         self._glide.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -633,6 +634,11 @@ class LessonCard(QWidget):
     def forget_marks(self) -> None:
         self._marks = []
 
+    def set_keep_out(self, rect: QRect | None) -> None:
+        """Keep clear of a fixed area (global rect), or of nothing with None. Unlike marks, clearing marks keeps it."""
+        self._keep_out = None if rect is None else QRect(rect)
+        self._dodge_marks()
+
     def _hold_fade(self) -> None:
         """You're using the card (scrolling, dragging, pointing at it): don't fade it away under you."""
         if self._fade_at is None or self._active_fade_seconds == CLEAR_FADE_SECONDS:
@@ -642,7 +648,10 @@ class LessonCard(QWidget):
     def _live_marks(self) -> list[QRect]:
         now = time.monotonic()
         self._marks = [(rect, expires) for rect, expires in self._marks if expires > now]
-        return [rect for rect, _ in self._marks]
+        rects = [rect for rect, _ in self._marks]
+        if self._keep_out is not None:
+            rects.append(self._keep_out)
+        return rects
 
     def _overlap_with_marks(self, top_left: QPoint, marks: list[QRect]) -> int:
         spot = QRect(top_left, self.size())

@@ -81,7 +81,7 @@ def test_a_launch_error_is_not_reported_as_opened(start_menu, recorder):
 def test_the_model_may_not_open_a_shell_but_the_user_may(start_menu, recorder, name):
     executor = make(start_menu, recorder)
     refused = executor.open_app(name, from_model=True)
-    assert not refused.ok and "ask you yourself" in refused.message
+    assert not refused.ok and "yourself" in refused.message
     assert recorder.launched == []
     assert executor.open_app(name).ok  # a spoken "open powershell" is the user's own words
 

@@ -135,7 +135,7 @@ class Executor:
         if shortcut is None:
             return Result(False, f"i can't find an app called {name[:40]}.")
         if from_model and _SHELL_NAME_PATTERN.search(shown):
-            return Result(False, f'i won\'t open {shown} on my own: ask you yourself to say "open {shown.lower()}".')
+            return Result(False, f'i won\'t open {shown} on my own: say "open {shown.lower()}" yourself if you want it.')
         return self._launch_target(str(shortcut), shown)
 
     def _launch_target(self, target: str, shown: str) -> Result:

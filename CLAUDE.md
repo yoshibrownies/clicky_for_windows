@@ -35,3 +35,6 @@ thread. Everything crosses threads as queued Qt signals.
 
 `app.main` wires all of this together (tray, clear controls, Esc handler, DNS fallback). Controller logic is tested
 with fakes for the services, mic and player (see `tests/test_controller.py`); the GUI pieces render offscreen.
+
+## Testing & Deployment
+General rules: the `coding-testing-deployment` skill. Restart script here: `Restart-Clicky.bat`.

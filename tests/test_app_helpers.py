@@ -6,7 +6,9 @@ from clicky.app import choose_model_for_backend, install_exception_logging, mask
 
 
 def test_choose_model_for_backend():
-    assert choose_model_for_backend("subscription", "gpt-6.1-terra") == "claude-opus-5-5"
+    # Sonnet, not Opus: Opus with screenshots often passes the 14 s mark, which hands the answer to the Windows voice.
+    assert choose_model_for_backend("subscription", "gpt-6.1-terra") == "claude-sonnet-5-5"
+    assert choose_model_for_backend("subscription", "claude-opus-5-5") == "claude-opus-5-5"
     assert choose_model_for_backend("subscription", "claude-haiku-5-5") == "claude-haiku-5-5"
     assert choose_model_for_backend("api", "claude-sonnet-5-5") == "gpt-6.1-terra"
     assert choose_model_for_backend("api", "gpt-6-luna") == "gpt-6-luna"

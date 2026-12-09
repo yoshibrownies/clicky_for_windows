@@ -24,7 +24,7 @@ def test_reads_values_and_strips_trailing_slash():
 def test_defaults():
     settings = load_settings({"CLICKY_WORKER_URL": "http://localhost:8787"})
     assert settings.hotkey == "win+alt"
-    assert settings.model == "gpt-6.1-terra"
+    assert settings.model == "claude-sonnet-5-5"
     assert settings.effort == "medium"
 
 
@@ -78,9 +78,16 @@ def test_unknown_voice_engine_is_a_config_error():
         load_settings({"CLICKY_WORKER_URL": "http://localhost:8787", "CLICKY_VOICE": "siri"})
 
 
-def test_backend_defaults_to_api():
+def test_backend_defaults_to_subscription_with_a_claude_model():
     settings = load_settings({"CLICKY_WORKER_URL": "http://localhost:8787"})
+    assert settings.backend == "subscription"
+    assert settings.model == "claude-sonnet-5-5"
+
+
+def test_backend_api_can_still_be_chosen_and_keeps_the_gpt_default():
+    settings = load_settings({"CLICKY_WORKER_URL": "http://localhost:8787", "CLICKY_BACKEND": "api"})
     assert settings.backend == "api"
+    assert settings.model == "gpt-6.1-terra"
 
 
 def test_backend_subscription_read_case_insensitive():
@@ -98,4 +105,4 @@ def test_models_for_backend():
 
     assert models_for_backend("api") == AVAILABLE_MODELS
     assert models_for_backend("subscription") == SUBSCRIPTION_MODELS
-    assert list(SUBSCRIPTION_MODELS) == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+    assert list(SUBSCRIPTION_MODELS) == ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]

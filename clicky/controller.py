@@ -32,6 +32,7 @@ from clicky.file_reader import read_for_model
 from clicky.openai_client import build_openai_chat_request_body
 from clicky.pointing import parse_point_tag
 from clicky.prompts import COMPANION_SYSTEM_PROMPT, CUT_OFF_MARKER, REFUSAL_SPOKEN_REPLY
+from clicky.reminders import parse_goal_command
 from clicky.screens import ScreenCapture, map_image_point_to_screen
 from clicky.tasks import TaskState, apply_task_update, parse_task_reply, step_back, task_context_text
 from clicky.visuals import extract_scene_blocks, first_block_start, heard_part, parse_visual_reply, visible_text
@@ -404,6 +405,7 @@ class CompanionController(QObject):
     scene_arrived = Signal(str, str)  # (name, scene JSON): a scene block that finished streaming after the reply
     task_changed = Signal(object)  # TaskState | None: the guided task moved, started or ended
     actions_ready = Signal(object)  # tuple[Action, ...]: a finished reply's copy/open/read buttons (never empty)
+    goal_command = Signal(object)  # reminders.GoalCommand: you said "my goal is …" (handled here, no model asked)
 
     # Internal: emitted from the asyncio thread, delivered on the GUI thread.
     _reply_ready = Signal(object)
@@ -417,6 +419,7 @@ class CompanionController(QObject):
     _interaction_failed = Signal(int, str)
     _nothing_heard = Signal(int)
     _processing_started = Signal(int)
+    _goal_heard = Signal(int, object)  # generation, GoalCommand
     _partial_transcript = Signal(int, str)
 
     def __init__(
@@ -474,6 +477,7 @@ class CompanionController(QObject):
         self._reply_complete.connect(self._on_reply_complete)
         self._interaction_failed.connect(self._on_interaction_failed)
         self._nothing_heard.connect(self._on_nothing_heard)
+        self._goal_heard.connect(self._on_goal_heard)
         self._processing_started.connect(self._on_processing_started)
         self._partial_transcript.connect(self._on_partial_transcript)
 
@@ -684,6 +688,11 @@ class CompanionController(QObject):
                 self._nothing_heard.emit(generation)
                 return
             self._partial_transcript.emit(generation, transcript)
+
+            goal_command = parse_goal_command(transcript)
+            if goal_command is not None:  # "my goal is …" sets the reminder goal; no model, no screenshots
+                self._goal_heard.emit(generation, goal_command)
+                return
 
             await self._respond(generation, transcript, screen_captures, question_ended_at, context=context)
         except asyncio.CancelledError:
@@ -1035,6 +1044,12 @@ class CompanionController(QObject):
         if self._is_current(generation):
             self._set_state(CompanionState.IDLE)
             self.notice.emit(NOTHING_HEARD_MESSAGE)
+
+    @Slot(int, object)
+    def _on_goal_heard(self, generation: int, command: object) -> None:
+        if self._is_current(generation):
+            self._set_state(CompanionState.IDLE)
+            self.goal_command.emit(command)
 
     @Slot(int, str)
     def _on_interaction_failed(self, generation: int, message: str) -> None:

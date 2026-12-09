@@ -119,6 +119,8 @@ Settings in `.env`:
 | `CLICKY_MODEL` | `gpt-6.1-terra` | `gpt-6.1-sol` (smartest) or `gpt-6-luna` (cheapest). Any `gpt-*` model goes to OpenAI. Claude (`claude-opus-5-5`, `claude-sonnet-5-5`) works if the Worker's Anthropic key is valid; hidden from the tray until then |
 | `CLICKY_EFFORT` | `medium` | `low` replies fastest; `high` thinks longest (slower, pricier). Also the tray's Thinking menu |
 | `CLICKY_BACKEND` | `subscription` | `subscription` answers through the `claude` CLI on your Claude plan (no API credits, Claude models only). Also the tray's Pay with menu |
+| `CLICKY_REMINDER_MINUTES` | `10` | Minutes between reminders (1 to 240). Say "my goal is to finish the PR review" and Clicky reminds you of it; "clear my goal" stops it. Tray → Reminders picks the source |
+| `CLICKY_FOCUS_FILE` | `~/Downloads/OS/context/current-focus.md` | Markdown file whose numbered "Priorities" list the "My focus file" reminder source reads. Read locally, never sent to a model |
 
 **Cost:** each question sends one compressed screenshot per monitor (≤1600 px, about 2,000 tokens each), the
 system prompt and your last 10 exchanges as text. A rough estimate from list prices (not measured) is

@@ -363,3 +363,25 @@ def test_tray_shows_the_running_version(qt_app):
     )
     texts = [action.text() for action in tray._menu.actions()]
     assert "Version b9602de (feat/initial-app)" in texts
+
+
+def test_tray_reminders_menu_picks_a_source(qt_app):
+    from clicky.reminders import SOURCES
+    from clicky.tray import ClickyTray
+
+    tray = ClickyTray(
+        hotkey_text="ctrl+alt",
+        models=AVAILABLE_MODELS,
+        selected_model="gpt-6.1-terra",
+        always_visible=True,
+        reminder_sources=SOURCES,
+        selected_reminder_source="goal",
+    )
+    chosen = []
+    tray.reminder_source_selected.connect(chosen.append)
+    menu = next(action.menu() for action in tray._menu.actions() if action.text() == "Reminders")
+    assert [action.text() for action in menu.actions()] == list(SOURCES.values())
+    assert [action.isChecked() for action in menu.actions()] == [True, False, False]
+    next(action for action in menu.actions() if action.text() == "My focus file").trigger()
+    next(action for action in menu.actions() if action.text() == "Off").trigger()
+    assert chosen == ["focus_file", "off"]

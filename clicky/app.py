@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import threading
+from datetime import date
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlparse
@@ -30,6 +31,16 @@ from clicky.lesson_card import CARD_WIDTH, DEFAULT_LINGER_SECONDS
 from clicky.motions import expand_motion
 from clicky.overlay import BuddyOverlay
 from clicky.playback import SpeechPlayer
+from clicky.reminder_timer import ReminderTimer
+from clicky.reminders import (
+    SOURCES,
+    ReminderStore,
+    build_reminder,
+    focus_file_path,
+    interval_minutes,
+    read_focus_file,
+    running_task_note,
+)
 from clicky.scene import parse_scene
 from clicky.screens import capture_all_screens
 from clicky.services import WorkerServices
@@ -271,6 +282,7 @@ def main() -> int:
         effort=settings.effort,
     )
     runner.submit(services.prepare_cli(starting_model, settings.effort))
+    reminder_store = ReminderStore(Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Clicky" / "reminders.json")
     build_info = read_build_info(PROJECT_ROOT)
     version_text = build_info.describe() if build_info else "unknown"
     tray = ClickyTray(
@@ -284,6 +296,8 @@ def main() -> int:
         version_text=version_text,
         backends=BACKEND_LABELS,
         selected_backend=settings.backend,
+        reminder_sources=SOURCES,
+        selected_reminder_source=reminder_store.source,
     )
     annotation_layer = AnnotationLayer()
     cards = CardStack()
@@ -455,6 +469,35 @@ def main() -> int:
     escape_bridge.tapped.connect(build_escape_handler(controller, clear_all, something_visible))
     escape_watcher = KeyTapWatcher(VK_ESCAPE, escape_bridge.tapped.emit)
     tray.forget_requested.connect(controller.forget)
+
+    focus_path = focus_file_path(os.environ)
+
+    def compose_reminder() -> str | None:
+        focus = read_focus_file(focus_path) if reminder_store.source == "focus_file" else None
+        return build_reminder(
+            reminder_store.source, reminder_store.goal, running_task_note(controller.task), focus, date.today()
+        )
+
+    reminder_timer = ReminderTimer(compose_reminder, interval_minutes(os.environ) * 60_000)
+    reminder_timer.reminder.connect(overlay.show_notice)
+    controller.state_changed.connect(lambda state: reminder_timer.set_busy(state != "idle"))
+
+    def handle_goal_command(command) -> None:
+        if command.kind == "set":
+            reminder_store.save("goal", command.text)
+            overlay.show_notice(f"got it. goal: {command.text}")
+        else:
+            reminder_store.save(reminder_store.source, "")
+            overlay.show_notice("okay, goal cleared.")
+        reminder_timer.start()
+
+    def choose_reminder_source(source: str) -> None:
+        reminder_store.save(source, reminder_store.goal)
+        reminder_timer.start()
+        overlay.show_notice("reminders off." if source == "off" else f"reminders: {SOURCES[source].lower()}.")
+
+    controller.goal_command.connect(handle_goal_command)
+    tray.reminder_source_selected.connect(choose_reminder_source)
     tray.forget_requested.connect(lambda: overlay.show_notice("okay, fresh start."))
 
     hotkey_bridge = HotkeyBridge()
@@ -467,6 +510,7 @@ def main() -> int:
         logger.info("Shutting down")
         hotkey_poller.stop()
         escape_watcher.stop()
+        reminder_timer.stop()
         controller.shutdown()
         try:
             runner.run(services.aclose(), timeout=3)
@@ -487,6 +531,7 @@ def main() -> int:
     tray.show()
     hotkey_poller.start()
     escape_watcher.start()
+    reminder_timer.start()
     overlay.show_notice(f"hi! hold {tray.pretty_hotkey} and talk to me.")
     tray.show_message("Clicky is running", f"Hold {tray.pretty_hotkey} and talk. Logs: {log_path}")
     logger.info(

@@ -2033,3 +2033,34 @@ def test_forget_ends_the_task(qt_app, runner):
     assert controller.task is None and changes == [None]
     controller.end_task()  # nothing left to end: no second signal
     assert changes == [None]
+
+
+def test_a_spoken_goal_is_handled_locally_without_asking_the_model(qt_app, runner):
+    services = FakeServices(transcript="My goal is to finish the PR review.")
+    controller, player, microphones, recorded = make_controller(runner, services)
+    goals = []
+    controller.goal_command.connect(goals.append)
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+
+    wait_until(lambda: goals)
+    assert (goals[0].kind, goals[0].text) == ("set", "finish the PR review")
+    wait_until(lambda: controller.state is CompanionState.IDLE)
+    assert services.request_bodies == []  # no model call, no screenshots sent
+    assert player.played == []
+    assert len(controller.history) == 0
+
+
+def test_ordinary_speech_still_goes_to_the_model(qt_app, runner):
+    services = FakeServices(transcript="what is my goal in life?")
+    controller, player, microphones, recorded = make_controller(runner, services)
+    goals = []
+    controller.goal_command.connect(goals.append)
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    assert goals == []
+    assert len(services.request_bodies) == 1

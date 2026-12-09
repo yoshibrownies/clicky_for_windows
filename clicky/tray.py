@@ -46,6 +46,7 @@ class ClickyTray(QObject):
     backend_selected = Signal(str)
     always_visible_toggled = Signal(bool)
     effort_selected = Signal(str)
+    reminder_source_selected = Signal(str)
     notepad_toggled = Signal(bool)
     forget_requested = Signal()
     clear_requested = Signal()
@@ -64,6 +65,8 @@ class ClickyTray(QObject):
         version_text: str = "",
         backends: Mapping[str, str] | None = None,
         selected_backend: str = "api",
+        reminder_sources: Mapping[str, str] | None = None,
+        selected_reminder_source: str = "goal",
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -118,6 +121,17 @@ class ClickyTray(QObject):
                 effort_group.addAction(effort_action)
                 thinking_menu.addAction(effort_action)
 
+        if reminder_sources:
+            reminders_menu = self._menu.addMenu("Reminders")
+            reminder_group = QActionGroup(reminders_menu)
+            reminder_group.setExclusive(True)
+            for source_id, source_name in reminder_sources.items():
+                source_action = QAction(source_name, reminders_menu, checkable=True)
+                source_action.setChecked(source_id == selected_reminder_source)
+                source_action.triggered.connect(self._make_reminder_source_handler(source_id))
+                reminder_group.addAction(source_action)
+                reminders_menu.addAction(source_action)
+
         notepad_action = QAction("Show lesson card", self._menu, checkable=True)
         notepad_action.setChecked(notepad_visible)
         notepad_action.toggled.connect(self.notepad_toggled.emit)
@@ -162,6 +176,13 @@ class ClickyTray(QObject):
             model_action.triggered.connect(self._make_model_handler(model_id))
             self._model_group.addAction(model_action)
             self._model_menu.addAction(model_action)
+
+    def _make_reminder_source_handler(self, source_id: str) -> Callable[[bool], None]:
+        def handle_source_triggered(checked: bool) -> None:
+            if checked:
+                self.reminder_source_selected.emit(source_id)
+
+        return handle_source_triggered
 
     def _make_backend_handler(self, backend_id: str) -> Callable[[bool], None]:
         def handle_backend_triggered(checked: bool) -> None:

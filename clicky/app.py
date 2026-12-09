@@ -23,6 +23,7 @@ from clicky.card_stack import CardStack
 from clicky.config import BACKEND_LABELS, EFFORT_LEVELS, ConfigError, load_settings, models_for_backend
 from clicky.controller import CompanionController, PointTarget
 from clicky.dns_fallback import install_dns_fallback
+from clicky.executor import Executor
 from clicky.followup_chips import FollowUpChips
 from clicky.fonts import load_fonts
 from clicky.hotkey import VK_ESCAPE, HotkeyParseError, HotkeyPoller, KeyTapWatcher, PushToTalkEvent, parse_hotkey
@@ -33,6 +34,7 @@ from clicky.overlay import BuddyOverlay
 from clicky.personal import STYLES, PersonalCommand, PersonalStore, about_text, apply_command
 from clicky.playback import SpeechPlayer
 from clicky.pointer_snap import PointerSnapper, windows_element_rect_backend
+from clicky.quick_actions import QuickActions
 from clicky.reminder_timer import ReminderTimer
 from clicky.reminders import (
     SOURCES,
@@ -506,6 +508,10 @@ def main() -> int:
 
     controller.goal_command.connect(handle_goal_command)
     controller.about_text = about_text(personal_store)
+    quick_actions = QuickActions(Executor())
+    controller.quick_handler = quick_actions.handle
+    quick_actions.notice.connect(overlay.show_notice)
+    quick_actions.toast.connect(tray.show_toast)
     pointer_snapper = PointerSnapper(windows_element_rect_backend())  # a no-op when comtypes is missing or disabled
     controller.pointer_snapper = pointer_snapper
     pointer_snapper.warm_up()  # the slow first-time setup happens now, not during an answer

@@ -2177,3 +2177,53 @@ def test_build_visual_plan_without_snap_is_unchanged():
 
     _, _, events = build_visual_plan("press it [POINT:640,360:save button] ok", [PRIMARY])
     assert [event.point for event in events if event.kind == "point"] == [(1024, 576)]
+
+
+def test_a_quick_command_is_done_locally_without_a_screenshot_or_the_model(qt_app, runner):
+    services = FakeServices(transcript="Set a timer for 5 minutes.")
+    controller, player, microphones, recorded = make_controller(runner, services)
+    seen = []
+    controller.quick_handler = lambda command: seen.append(command) or True
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+
+    wait_until(lambda: seen)
+    wait_until(lambda: controller.state is CompanionState.IDLE)
+    assert (seen[0].kind, seen[0].seconds) == ("timer", 300)
+    assert services.request_bodies == [] and len(controller.history) == 0
+
+
+def test_an_unhandled_quick_command_goes_on_to_the_model(qt_app, runner):
+    services = FakeServices(transcript="Open source licenses")
+    controller, player, microphones, recorded = make_controller(runner, services)
+    controller.quick_handler = lambda command: False  # not an app or a site Clicky knows
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    assert len(services.request_bodies) == 1
+
+
+def test_a_failing_quick_handler_falls_back_to_the_model(qt_app, runner):
+    services = FakeServices(transcript="Open notepad")
+    controller, player, microphones, recorded = make_controller(runner, services)
+
+    def broken(command):
+        raise RuntimeError("scan failed")
+
+    controller.quick_handler = broken
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    assert len(services.request_bodies) == 1
+
+
+def test_without_a_quick_handler_commands_still_reach_the_model(qt_app, runner):
+    services = FakeServices(transcript="Set a timer for 5 minutes.")
+    controller, player, microphones, recorded = make_controller(runner, services)
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    assert len(services.request_bodies) == 1

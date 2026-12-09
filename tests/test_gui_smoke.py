@@ -418,3 +418,12 @@ def test_tray_style_menu_picks_a_style_and_notes_menu_lists_and_forgets(qt_app):
     notes.clear()
     notes_menu.aboutToShow.emit()
     assert [(a.text(), a.isEnabled()) for a in notes_menu.actions()] == [("No notes (say: remember …)", False)]
+
+
+def test_tray_can_show_a_toast_without_failing(qt_app):
+    from clicky.tray import ClickyTray
+
+    tray = ClickyTray(
+        hotkey_text="ctrl+alt", models=AVAILABLE_MODELS, selected_model="gpt-6.1-terra", always_visible=True
+    )
+    tray.show_toast("Clicky timer", "timer done: tea")  # a headless tray has nowhere to show it; it must not raise

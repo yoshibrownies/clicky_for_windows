@@ -181,6 +181,10 @@ class ClickyTray(QObject):
         self._tray_icon.setToolTip(f"Clicky — hold {self.pretty_hotkey} to talk")
         self._tray_icon.activated.connect(self._on_activated)
 
+    def show_toast(self, title: str, text: str) -> None:
+        """A Windows notification (timers and reminders going off)."""
+        self._tray_icon.showMessage(title, text, QSystemTrayIcon.MessageIcon.Information, 8000)
+
     @property
     def pretty_hotkey(self) -> str:
         return " + ".join(part.strip().replace("_", " ").title() for part in self._hotkey_text.split("+"))

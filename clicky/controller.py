@@ -34,6 +34,7 @@ from clicky.personal import parse_personal_command
 from clicky.pointer_snap import PointerSnapper, snap_logical_point
 from clicky.pointing import parse_point_tag
 from clicky.prompts import COMPANION_SYSTEM_PROMPT, CUT_OFF_MARKER, REFUSAL_SPOKEN_REPLY
+from clicky.quick_commands import QuickCommand, parse_quick_command
 from clicky.reminders import parse_goal_command
 from clicky.screens import ScreenCapture, ScreenGeometry, map_image_point_to_screen
 from clicky.skills import skills_text
@@ -433,6 +434,7 @@ class CompanionController(QObject):
     _processing_started = Signal(int)
     _goal_heard = Signal(int, object)  # generation, GoalCommand
     _personal_heard = Signal(int, object)  # generation, PersonalCommand
+    _quick_heard = Signal(int)  # generation: a quick command was done locally
     _partial_transcript = Signal(int, str)
 
     def __init__(
@@ -479,6 +481,7 @@ class CompanionController(QObject):
         self._holding_generation: int | None = None
         # The guided task in progress. GUI thread only: each turn gets a text copy (task_context_text) instead.
         self.task: TaskState | None = None
+        self.quick_handler: Callable[[QuickCommand], bool] | None = None  # set by the app (quick_actions.py)
         self.pointer_snapper: PointerSnapper | None = None  # set by the app; None = point at the raw coordinates
         self.about_text = (
             ""  # personal.about_text: name, style and notes, set by the app; goes in the extra prompt sections
@@ -496,6 +499,7 @@ class CompanionController(QObject):
         self._nothing_heard.connect(self._on_nothing_heard)
         self._goal_heard.connect(self._on_goal_heard)
         self._personal_heard.connect(self._on_personal_heard)
+        self._quick_heard.connect(self._on_quick_heard)
         self._processing_started.connect(self._on_processing_started)
         self._partial_transcript.connect(self._on_partial_transcript)
 
@@ -714,6 +718,15 @@ class CompanionController(QObject):
             personal_command = parse_personal_command(transcript)
             if personal_command is not None:  # "call me …", "be short", "remember …": kept locally, no model
                 self._personal_heard.emit(generation, personal_command)
+                return
+            quick_command = parse_quick_command(transcript)
+            # "open X", timers: done here with no screenshot and no model (the handler says False for "not mine")
+            if (
+                quick_command is not None
+                and self.quick_handler is not None
+                and await self._run_quick_command(quick_command)
+            ):
+                self._quick_heard.emit(generation)
                 return
 
             await self._respond(generation, transcript, screen_captures, question_ended_at, context=context)
@@ -1075,6 +1088,20 @@ class CompanionController(QObject):
         if self._is_current(generation):
             self._set_state(CompanionState.IDLE)
             self.goal_command.emit(command)
+
+    async def _run_quick_command(self, command: QuickCommand) -> bool:
+        """True when `quick_handler` dealt with it. It runs in a worker thread (it may touch the disk); False or an
+        error means the model answers as usual."""
+        try:
+            return bool(await asyncio.to_thread(self.quick_handler, command))
+        except Exception:
+            logger.exception("Quick command failed; asking the model instead")
+            return False
+
+    @Slot(int)
+    def _on_quick_heard(self, generation: int) -> None:
+        if self._is_current(generation):
+            self._set_state(CompanionState.IDLE)
 
     def _snap_point(self, geometry: ScreenGeometry, x: int, y: int) -> tuple[int, int]:
         return snap_logical_point(self.pointer_snapper, geometry, x, y)

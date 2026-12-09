@@ -30,6 +30,7 @@ from clicky.config import is_openai_model
 from clicky.conversation import ConversationHistory
 from clicky.file_reader import read_for_model
 from clicky.openai_client import build_openai_chat_request_body
+from clicky.personal import parse_personal_command
 from clicky.pointing import parse_point_tag
 from clicky.prompts import COMPANION_SYSTEM_PROMPT, CUT_OFF_MARKER, REFUSAL_SPOKEN_REPLY
 from clicky.reminders import parse_goal_command
@@ -406,6 +407,9 @@ class CompanionController(QObject):
     scene_arrived = Signal(str, str)  # (name, scene JSON): a scene block that finished streaming after the reply
     task_changed = Signal(object)  # TaskState | None: the guided task moved, started or ended
     actions_ready = Signal(object)  # tuple[Action, ...]: a finished reply's copy/open/read buttons (never empty)
+    personal_command = Signal(
+        object
+    )  # personal.PersonalCommand: call me / be short / remember … (handled here, no model)
     goal_command = Signal(object)  # reminders.GoalCommand: you said "my goal is …" (handled here, no model asked)
 
     # Internal: emitted from the asyncio thread, delivered on the GUI thread.
@@ -421,6 +425,7 @@ class CompanionController(QObject):
     _nothing_heard = Signal(int)
     _processing_started = Signal(int)
     _goal_heard = Signal(int, object)  # generation, GoalCommand
+    _personal_heard = Signal(int, object)  # generation, PersonalCommand
     _partial_transcript = Signal(int, str)
 
     def __init__(
@@ -467,6 +472,9 @@ class CompanionController(QObject):
         self._holding_generation: int | None = None
         # The guided task in progress. GUI thread only: each turn gets a text copy (task_context_text) instead.
         self.task: TaskState | None = None
+        self.about_text = (
+            ""  # personal.about_text: name, style and notes, set by the app; goes in the extra prompt sections
+        )
 
         self._reply_ready.connect(self._on_reply_ready)
         self._reply_text_complete.connect(self._on_reply_text_complete)
@@ -479,6 +487,7 @@ class CompanionController(QObject):
         self._interaction_failed.connect(self._on_interaction_failed)
         self._nothing_heard.connect(self._on_nothing_heard)
         self._goal_heard.connect(self._on_goal_heard)
+        self._personal_heard.connect(self._on_personal_heard)
         self._processing_started.connect(self._on_processing_started)
         self._partial_transcript.connect(self._on_partial_transcript)
 
@@ -694,6 +703,10 @@ class CompanionController(QObject):
             if goal_command is not None:  # "my goal is …" sets the reminder goal; no model, no screenshots
                 self._goal_heard.emit(generation, goal_command)
                 return
+            personal_command = parse_personal_command(transcript)
+            if personal_command is not None:  # "call me …", "be short", "remember …": kept locally, no model
+                self._personal_heard.emit(generation, personal_command)
+                return
 
             await self._respond(generation, transcript, screen_captures, question_ended_at, context=context)
         except asyncio.CancelledError:
@@ -738,7 +751,7 @@ class CompanionController(QObject):
             history_messages=self.history.as_messages(),
             screenshots=[(capture.jpeg_bytes, capture.label) for capture in screen_captures],
             user_transcript=transcript if not context else f"{transcript}\n\n{context}",
-            skills_text=skills_text(transcript, context),
+            skills_text="\n\n".join(part for part in (self.about_text, skills_text(transcript, context)) if part),
         )
         history_transcript = remembered_transcript or transcript
         streaming = _StreamingReply()
@@ -1052,6 +1065,12 @@ class CompanionController(QObject):
         if self._is_current(generation):
             self._set_state(CompanionState.IDLE)
             self.goal_command.emit(command)
+
+    @Slot(int, object)
+    def _on_personal_heard(self, generation: int, command: object) -> None:
+        if self._is_current(generation):
+            self._set_state(CompanionState.IDLE)
+            self.personal_command.emit(command)
 
     @Slot(int, str)
     def _on_interaction_failed(self, generation: int, message: str) -> None:

@@ -2109,3 +2109,45 @@ def test_a_job_question_carries_the_doing_skill(qt_app, runner):
 
     system = services.request_bodies[0]["system"]
     assert "[TASK:short goal]" in system and "<copy label=" in system
+
+
+def test_a_spoken_personal_command_is_handled_locally_without_asking_the_model(qt_app, runner):
+    services = FakeServices(transcript="Remember that I use Python 3.13.")
+    controller, player, microphones, recorded = make_controller(runner, services)
+    commands = []
+    controller.personal_command.connect(commands.append)
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+
+    wait_until(lambda: commands)
+    assert (commands[0].kind, commands[0].text) == ("remember", "I use Python 3.13")
+    wait_until(lambda: controller.state is CompanionState.IDLE)
+    assert services.request_bodies == [] and len(controller.history) == 0
+
+
+def test_about_text_goes_in_the_system_area_between_the_prompt_and_the_skills(qt_app, runner):
+    services = FakeServices(transcript="Explain how bubble sort works.")
+    controller, player, microphones, recorded = make_controller(runner, services)
+    controller.about_text = "about the user (test): call them Yoshi."
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+
+    system = services.request_bodies[0]["system"]
+    assert system.startswith(COMPANION_SYSTEM_PROMPT)
+    assert system.index("call them Yoshi") < system.index("[ANIMATE:name]")  # persona first, then the drawing skill
+    assert "call them Yoshi" not in _last_text(services.request_bodies[0])
+    assert "call them Yoshi" not in str(controller.history.as_messages())
+
+
+def test_no_about_text_leaves_the_system_prompt_alone(qt_app, runner):
+    services = FakeServices(transcript="where's the save button")
+    controller, player, microphones, recorded = make_controller(runner, services)
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+
+    assert services.request_bodies[0]["system"] == COMPANION_SYSTEM_PROMPT

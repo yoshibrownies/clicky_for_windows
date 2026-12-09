@@ -512,6 +512,7 @@ def main() -> int:
     controller.quick_handler = quick_actions.handle
     quick_actions.notice.connect(overlay.show_notice)
     quick_actions.toast.connect(tray.show_toast)
+    controller.do_requested.connect(quick_actions.run_model_actions)
     pointer_snapper = PointerSnapper(windows_element_rect_backend())  # a no-op when comtypes is missing or disabled
     controller.pointer_snapper = pointer_snapper
     pointer_snapper.warm_up()  # the slow first-time setup happens now, not during an answer

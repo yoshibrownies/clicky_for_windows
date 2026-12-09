@@ -56,7 +56,7 @@ TAG_START_PATTERN = re.compile(r"\[([A-Z]{2,12}):")
 # They produce no visual events but are stripped from speech.
 TASK_TAG_NAMES = frozenset({"TASK", "PLAN", "CURRENT", "CHECK", "TASKDONE"})
 # Open/read tags (parsed by actions.py). No visual events; stripped from speech.
-ACTION_TAG_NAMES = frozenset({"OPEN", "READ"})
+ACTION_TAG_NAMES = frozenset({"OPEN", "READ", "DO"})
 KNOWN_TAG_NAMES = frozenset(
     {
         "POINT",

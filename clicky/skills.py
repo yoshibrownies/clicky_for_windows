@@ -29,7 +29,8 @@ _DOING_WORDS = re.compile(
     r"won'?t (start|open|run|load|work)|can'?t (open|find|run|connect)|command\w*|terminal|powershell|cmd|shell|"
     r"files?|folders?|director(y|ies)|paths?|settings?|logs?|projects?|repo(sitory)?|git|ssh|token|api key|mcp|"
     r"how (do|can|should) i|how to|walk me through|step by step|help me|read|open|run|launch|download|update|"
-    r"uninstall|enable|disable|change|create|delete|move|copy|rename|script|\.\w{2,4}\b)",
+    r"uninstall|enable|disable|change|create|delete|move|copy|rename|script|timers?|remind\w*|search for|look up|"
+    r"google|\.\w{2,4}\b)",
     re.IGNORECASE,
 )
 

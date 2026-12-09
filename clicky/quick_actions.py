@@ -8,8 +8,11 @@ only says "timer set" once the QTimer is running. Every notice repeats what the 
 
 from __future__ import annotations
 
+import threading
+
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
+from clicky.do_tags import DoAction
 from clicky.executor import Executor
 from clicky.quick_commands import QuickCommand
 
@@ -53,6 +56,29 @@ class QuickActions(QObject):
             self._stop_requested.emit()
             return True
         return False
+
+    def run_model_actions(self, actions: tuple[DoAction, ...]) -> None:
+        """Do what a finished reply's [DO:...] tags asked, off the GUI thread (a Start Menu scan touches the disk).
+        The executor is asked again with from_model=True, so shells stay refused; every result is reported as it is."""
+        if actions:
+            threading.Thread(target=self._run_model_actions, args=(actions,), daemon=True, name="clicky-do").start()
+
+    def _run_model_actions(self, actions: tuple[DoAction, ...]) -> None:
+        messages: list[str] = []
+        for action in actions:
+            if action.kind == "app":
+                messages.append(self._executor.open_app(action.text, from_model=True).message)
+            elif action.kind == "site":
+                site = self._executor.open_site(action.text)
+                messages.append(site.message if site is not None else f"i don't know a site called {action.text}.")
+            elif action.kind == "search":
+                messages.append(self._executor.web_search(action.text).message)
+            elif action.kind == "timer":
+                self._start_requested.emit("timer", action.text, action.seconds)
+            elif action.kind == "remind":
+                self._start_requested.emit("remind_in", action.text, action.seconds)
+        if messages:
+            self.notice.emit(" ".join(messages))
 
     def _open(self, name: str) -> bool:
         result = self._executor.open_app(name)

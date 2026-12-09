@@ -2227,3 +2227,29 @@ def test_without_a_quick_handler_commands_still_reach_the_model(qt_app, runner):
     controller.handle_push_to_talk_released()
     wait_until(lambda: controller.state is CompanionState.RESPONDING)
     assert len(services.request_bodies) == 1
+
+
+def test_do_tags_arrive_after_a_finished_reply(qt_app, runner):
+    from clicky.do_tags import DoAction
+
+    services = FakeServices(reply_chunks=("opening it. ", "[DO:app:Notepad]"))
+    controller, *_ = make_controller(runner, services)
+    batches = []
+    controller.do_requested.connect(batches.append)
+    controller.ask_typed("open notepad and help me write")
+    wait_until(lambda: batches)
+    assert batches[0] == (DoAction("app", "Notepad"),)
+
+
+def test_an_interrupted_reply_never_runs_its_do_tags(qt_app, runner):
+    services = GatedStreamServices(reply_chunks=("opening it. ",), late_chunks=("[DO:app:Notepad]",))
+    controller, *_ = make_controller(runner, services)
+    batches = []
+    controller.do_requested.connect(batches.append)
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: services.request_bodies and controller.state is CompanionState.PROCESSING)
+    assert controller.stop_speaking() is True
+    runner.call_soon(services.release.set)
+    settle(runner)
+    assert batches == []

@@ -124,3 +124,48 @@ def test_the_real_executor_class_fits_the_glue(qt_app, tmp_path):
     actions, notices, _ = make(qt_app, executor)
     assert actions.handle(QuickCommand("open", "github")) is True
     assert notices == ["opened Github."] or notices == ["opened github."]
+
+
+def test_model_requests_run_from_the_model_with_honest_results(qt_app):
+    from clicky.do_tags import DoAction
+
+    class ModelExecutor(FakeExecutor):
+        def open_app(self, name, *, from_model=False):
+            self.calls.append(("app", name, from_model))
+            return Result(False, "i won't open it") if name == "powershell" else Result(True, f"opened {name}.")
+
+        def web_search(self, query):
+            self.calls.append(("search", query))
+            return Result(True, f"opened a search for {query}.")
+
+    executor = ModelExecutor(sites={"youtube"})
+    actions, notices, _ = make(qt_app, executor)
+    actions._run_model_actions(
+        (
+            DoAction("app", "Notepad"),
+            DoAction("app", "powershell"),
+            DoAction("site", "youtube"),
+            DoAction("search", "x"),
+        )
+    )
+    assert ("app", "Notepad", True) in executor.calls and ("app", "powershell", True) in executor.calls  # from_model
+    assert notices == ["opened Notepad. i won't open it opened youtube. opened a search for x."]
+
+
+def test_model_timers_and_reminders_use_the_same_honest_path(qt_app):
+    from clicky.do_tags import DoAction
+
+    actions, notices, _ = make(qt_app)
+    actions._run_model_actions((DoAction("timer", "tea", 600), DoAction("remind", "stretch", 600)))
+    pump(0.05)
+    assert notices == ["timer set: 10 minutes (tea).", "okay, i'll remind you in 10 minutes to stretch."]
+    actions.handle(QuickCommand("stop_timer"))
+    pump(0.05)
+
+
+def test_an_unknown_site_from_the_model_is_not_claimed(qt_app):
+    from clicky.do_tags import DoAction
+
+    actions, notices, _ = make(qt_app, FakeExecutor())
+    actions._run_model_actions((DoAction("site", "evil-site"),))
+    assert notices == ["i don't know a site called evil-site."]

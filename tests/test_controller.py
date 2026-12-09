@@ -2253,3 +2253,16 @@ def test_an_interrupted_reply_never_runs_its_do_tags(qt_app, runner):
     runner.call_soon(services.release.set)
     settle(runner)
     assert batches == []
+
+
+def test_an_edit_block_arrives_as_a_request_and_is_not_spoken(qt_app, runner):
+    from clicky.edit_tags import EditRequest
+
+    services = FakeServices(reply_chunks=("here is the fix. ", '<edit path="C:\\work\\a.txt">new\n</edit>'))
+    controller, player, *_ = make_controller(runner, services)
+    requests = []
+    controller.edit_requested.connect(requests.append)
+    controller.ask_typed("fix a.txt")
+    wait_until(lambda: requests)
+    assert requests[0] == EditRequest("edit", "C:\\work\\a.txt", "new\n")
+    assert all("new" not in str(spoken) for spoken in getattr(player, "spoken", []))

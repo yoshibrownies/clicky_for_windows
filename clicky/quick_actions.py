@@ -13,7 +13,9 @@ import threading
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from clicky.do_tags import DoAction
+from clicky.edit_tags import EditRequest
 from clicky.executor import Executor
+from clicky.file_edit import FileEditor
 from clicky.quick_commands import QuickCommand
 
 MAX_TIMERS = 5
@@ -32,15 +34,21 @@ def describe_duration(seconds: int) -> str:
 class QuickActions(QObject):
     notice = Signal(str)  # a line for the speech bubble
     toast = Signal(str, str)  # (title, text): a Windows notification, for timers and reminders going off
+    diff_ready = Signal(str)  # a proposed file change, as a diff for the card
+    _propose_requested = Signal(object)
+    _edit_reply = Signal(str)  # "apply_edit" | "cancel_edit" | "undo_edit"
     _start_requested = Signal(str, str, int)  # kind ("timer" | "remind_in"), text, seconds
     _stop_requested = Signal()
 
-    def __init__(self, executor: Executor, parent: QObject | None = None) -> None:
+    def __init__(self, executor: Executor, parent: QObject | None = None, *, editor: FileEditor | None = None) -> None:
         super().__init__(parent)
         self._executor = executor
+        self._editor = editor
         self._timers: list[QTimer] = []
         self._start_requested.connect(self._on_start)
         self._stop_requested.connect(self._on_stop)
+        self._propose_requested.connect(self._on_propose)
+        self._edit_reply.connect(self._on_edit_reply)
 
     @property
     def running_count(self) -> int:
@@ -55,7 +63,45 @@ class QuickActions(QObject):
         if command.kind == "stop_timer":
             self._stop_requested.emit()
             return True
+        if command.kind in ("apply_edit", "cancel_edit", "undo_edit"):
+            # With nothing to apply or cancel, "apply it" is ordinary talk: the model answers it.
+            if command.kind != "undo_edit" and (self._editor is None or self._editor.pending is None):
+                return False
+            self._edit_reply.emit(command.kind)
+            return True
         return False
+
+    def propose(self, request: EditRequest) -> None:
+        """A finished reply asked to change a file: show the diff and wait for the user's yes (any thread)."""
+        self._propose_requested.emit(request)
+
+    @Slot(object)
+    def _on_propose(self, request: EditRequest) -> None:
+        if self._editor is None or not self._editor.enabled:
+            self.notice.emit("file editing is turned off: add a folder to the editable folders first.")
+            return
+        if request.kind == "delete":
+            proposed = self._editor.propose_delete(request.path)
+        else:
+            proposed = self._editor.propose_edit(request.path, request.new_text or "")
+        if proposed.proposal is None:
+            self.notice.emit(proposed.refusal or "i can't change that.")
+            return
+        self.diff_ready.emit(proposed.proposal.diff)
+        name = proposed.proposal.path.name
+        verb = {"edit": "change", "new": "create", "delete": "delete"}[proposed.proposal.kind]
+        self.notice.emit(f'i\'d {verb} {name}. say "apply it" or "cancel the change".')
+
+    @Slot(str)
+    def _on_edit_reply(self, kind: str) -> None:
+        if self._editor is None:
+            return
+        if kind == "cancel_edit":
+            self._editor.cancel_pending()
+            self.notice.emit("okay, i left it alone.")
+            return
+        outcome = self._editor.undo_last() if kind == "undo_edit" else self._editor.apply_pending()
+        self.notice.emit(outcome.message)
 
     def run_model_actions(self, actions: tuple[DoAction, ...]) -> None:
         """Do what a finished reply's [DO:...] tags asked, off the GUI thread (a Start Menu scan touches the disk).

@@ -67,6 +67,7 @@ class Settings:
     voice_engine: str = DEFAULT_VOICE_ENGINE
     kokoro_voice: str = DEFAULT_KOKORO_VOICE
     backend: str = DEFAULT_BACKEND
+    edit_folders: tuple[str, ...] = ()  # folders Clicky may edit files in (off when empty)
 
     @property
     def chat_url(self) -> str:
@@ -126,4 +127,7 @@ def load_settings(environment: Mapping[str, str]) -> Settings:
         effort=effort,
         voice_engine=voice_engine,
         kokoro_voice=_read_value(environment, "CLICKY_KOKORO_VOICE", DEFAULT_KOKORO_VOICE),
+        edit_folders=tuple(
+            part.strip() for part in (environment.get("CLICKY_EDIT_FOLDERS") or "").split(";") if part.strip()
+        ),
     )

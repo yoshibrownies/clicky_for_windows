@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from clicky.visuals import COPY_BLOCK_PATTERN, UNFINISHED_COPY_BLOCK_PATTERN, find_tags
+from clicky.visuals import (
+    COPY_BLOCK_PATTERN,
+    EDIT_BLOCK_PATTERN,
+    UNFINISHED_COPY_BLOCK_PATTERN,
+    UNFINISHED_EDIT_BLOCK_PATTERN,
+    find_tags,
+)
 
 MAX_COPIES = 3
 MAX_OPENS = 3
@@ -224,6 +230,7 @@ def parse_actions(full_text: str) -> tuple[Action, ...]:
         return " " * len(match.group(0))
 
     tag_text = UNFINISHED_COPY_BLOCK_PATTERN.sub(blank, COPY_BLOCK_PATTERN.sub(blank, full_text))
+    tag_text = UNFINISHED_EDIT_BLOCK_PATTERN.sub(blank, EDIT_BLOCK_PATTERN.sub(blank, tag_text))
     for tag in find_tags(tag_text):
         if not tag.closed:
             continue

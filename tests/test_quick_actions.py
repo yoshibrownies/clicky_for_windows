@@ -169,3 +169,73 @@ def test_an_unknown_site_from_the_model_is_not_claimed(qt_app):
     actions, notices, _ = make(qt_app, FakeExecutor())
     actions._run_model_actions((DoAction("site", "evil-site"),))
     assert notices == ["i don't know a site called evil-site."]
+
+
+def edit_setup(qt_app, tmp_path):
+    from clicky.file_edit import FileEditor
+
+    folder = tmp_path / "work"
+    folder.mkdir()
+    editor = FileEditor(folders=[folder], backup_dir=tmp_path / "bk", recycle=lambda p: p.unlink())
+    actions = QuickActions(FakeExecutor(), editor=editor)
+    notices, diffs = [], []
+    actions.notice.connect(notices.append)
+    actions.diff_ready.connect(diffs.append)
+    return actions, editor, folder, notices, diffs
+
+
+def test_a_proposal_shows_the_diff_and_waits_for_a_spoken_yes(qt_app, tmp_path):
+    from clicky.edit_tags import EditRequest
+
+    actions, editor, folder, notices, diffs = edit_setup(qt_app, tmp_path)
+    target = folder / "a.txt"
+    target.write_text("old\n", encoding="utf-8")
+    actions.propose(EditRequest("edit", str(target), "new\n"))
+    pump(0.05)
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert "-old" in diffs[0] and "+new" in diffs[0]
+    assert "apply it" in notices[-1]
+    assert actions.handle(QuickCommand("apply_edit")) is True
+    pump(0.05)
+    assert target.read_text(encoding="utf-8") == "new\n" and notices[-1] == "changed a.txt."
+    assert actions.handle(QuickCommand("undo_edit")) is True
+    pump(0.05)
+    assert target.read_text(encoding="utf-8") == "old\n"
+
+
+def test_a_refused_proposal_says_why_and_changes_nothing(qt_app, tmp_path):
+    from clicky.edit_tags import EditRequest
+
+    actions, editor, folder, notices, diffs = edit_setup(qt_app, tmp_path)
+    actions.propose(EditRequest("edit", str(tmp_path / "elsewhere.txt"), "x"))
+    pump(0.05)
+    assert diffs == [] and "outside" in notices[-1]
+    assert editor.pending is None
+
+
+def test_apply_with_nothing_pending_goes_to_the_model(qt_app, tmp_path):
+    actions, *_ = edit_setup(qt_app, tmp_path)
+    assert actions.handle(QuickCommand("apply_edit")) is False
+    assert actions.handle(QuickCommand("cancel_edit")) is False
+
+
+def test_cancel_drops_the_pending_change(qt_app, tmp_path):
+    from clicky.edit_tags import EditRequest
+
+    actions, editor, folder, notices, _ = edit_setup(qt_app, tmp_path)
+    (folder / "a.txt").write_text("a", encoding="utf-8")
+    actions.propose(EditRequest("edit", str(folder / "a.txt"), "b"))
+    pump(0.05)
+    assert actions.handle(QuickCommand("cancel_edit")) is True
+    pump(0.05)
+    assert editor.pending is None and (folder / "a.txt").read_text(encoding="utf-8") == "a"
+    assert notices[-1] == "okay, i left it alone."
+
+
+def test_without_editable_folders_a_proposal_says_it_is_off(qt_app):
+    from clicky.edit_tags import EditRequest
+
+    actions, notices, _ = make(qt_app)
+    actions.propose(EditRequest("edit", r"C:x.txt", "x"))
+    pump(0.05)
+    assert "turned off" in notices[-1]

@@ -75,3 +75,27 @@ def test_open_target_is_cleaned_and_bounded():
     assert parse_quick_command("open " + "a" * 80) is None
     assert parse_quick_command('open "C:\\Windows\\System32\\cmd.exe"') is None  # paths aren't app names
     assert parse_quick_command("open https://evil.example") is None  # links go through the panel's rules
+
+
+@pytest.mark.parametrize(
+    "spoken, kind",
+    [
+        ("Yes, apply it.", "apply_edit"),
+        ("apply it", "apply_edit"),
+        ("Apply the change", "apply_edit"),
+        ("yes apply that change", "apply_edit"),
+        ("cancel the change", "cancel_edit"),
+        ("don't apply it", "cancel_edit"),
+        ("undo that edit", "undo_edit"),
+        ("undo the last change", "undo_edit"),
+    ],
+)
+def test_spoken_replies_to_a_file_change(spoken, kind):
+    assert parse_quick_command(spoken) == QuickCommand(kind)
+
+
+@pytest.mark.parametrize(
+    "spoken", ["yes", "okay", "do it", "apply for the job", "undo", "apply it to the roof please now"]
+)
+def test_a_bare_yes_or_other_talk_is_not_an_apply(spoken):
+    assert parse_quick_command(spoken) is None

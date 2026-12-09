@@ -29,6 +29,7 @@ from clicky.claude_client import ChatStreamEvent, StreamFinished, TextDelta, bui
 from clicky.config import is_openai_model
 from clicky.conversation import ConversationHistory
 from clicky.do_tags import parse_do_actions
+from clicky.edit_tags import parse_edit_request
 from clicky.file_reader import read_for_model
 from clicky.openai_client import build_openai_chat_request_body
 from clicky.personal import parse_personal_command
@@ -415,6 +416,7 @@ class CompanionController(QObject):
     notice = Signal(str)  # short message shown in the bubble (errors, "didn't catch that")
     scene_arrived = Signal(str, str)  # (name, scene JSON): a scene block that finished streaming after the reply
     task_changed = Signal(object)  # TaskState | None: the guided task moved, started or ended
+    edit_requested = Signal(object)  # EditRequest: a finished reply asked to change or delete a file
     do_requested = Signal(object)  # tuple[DoAction, ...]: a finished reply's [DO:...] tags (the safe closed set)
     actions_ready = Signal(object)  # tuple[Action, ...]: a finished reply's copy/open/read buttons (never empty)
     personal_command = Signal(
@@ -1136,6 +1138,9 @@ class CompanionController(QObject):
         actions = parse_actions(reply_text)
         if actions:
             self.actions_ready.emit(actions)
+        edit_request = parse_edit_request(reply_text)
+        if edit_request is not None:
+            self.edit_requested.emit(edit_request)
         do_actions = parse_do_actions(reply_text)
         if do_actions:
             self.do_requested.emit(do_actions)

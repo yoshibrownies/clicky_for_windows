@@ -12,7 +12,13 @@ import re
 from dataclasses import dataclass
 
 from clicky.quick_commands import parse_duration
-from clicky.visuals import COPY_BLOCK_PATTERN, UNFINISHED_COPY_BLOCK_PATTERN, find_tags
+from clicky.visuals import (
+    COPY_BLOCK_PATTERN,
+    EDIT_BLOCK_PATTERN,
+    UNFINISHED_COPY_BLOCK_PATTERN,
+    UNFINISHED_EDIT_BLOCK_PATTERN,
+    find_tags,
+)
 
 MAX_DO = 3
 MAX_DO_TEXT = 100
@@ -64,6 +70,7 @@ def parse_do_actions(full_text: str) -> tuple[DoAction, ...]:
         return " " * len(match.group(0))
 
     tag_text = UNFINISHED_COPY_BLOCK_PATTERN.sub(blank, COPY_BLOCK_PATTERN.sub(blank, full_text))
+    tag_text = UNFINISHED_EDIT_BLOCK_PATTERN.sub(blank, EDIT_BLOCK_PATTERN.sub(blank, tag_text))
     found: list[DoAction] = []
     for tag in find_tags(tag_text):
         if tag.name == "DO" and tag.closed:

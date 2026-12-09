@@ -31,6 +31,14 @@ _UNITS = {"second": 1, "sec": 1, "minute": 60, "min": 60, "hour": 3600, "hr": 36
 _PART = re.compile(
     r"(?P<number>\d+(?:\.\d+)?|[a-z]+(?:-[a-z]+)?)\s*(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?)\b"
 )
+_APPLY_EDIT = re.compile(
+    r"^(?:yes[, ]+)?apply (?:it|that|this|the (?:change|edit)|that (?:change|edit))$", re.IGNORECASE
+)
+_CANCEL_EDIT = re.compile(
+    r"^(?:no[, ]+)?(?:cancel (?:it|that|the (?:change|edit))|don'?t apply (?:it|that|the (?:change|edit)))$",
+    re.IGNORECASE,
+)
+_UNDO_EDIT = re.compile(r"^undo (?:that|the last|the) (?:edit|change)$", re.IGNORECASE)
 _FILLER = re.compile(r"^(?:ok(?:ay)?|hey|so|right|alright|well|please)[,.]?\s+", re.IGNORECASE)
 
 
@@ -90,6 +98,9 @@ def parse_quick_command(spoken: str) -> QuickCommand | None:
         return None
     if _STOP_TIMER.match(text):
         return QuickCommand("stop_timer")
+    for pattern, kind in ((_APPLY_EDIT, "apply_edit"), (_CANCEL_EDIT, "cancel_edit"), (_UNDO_EDIT, "undo_edit")):
+        if pattern.match(text):
+            return QuickCommand(kind)
     if match := _TIMER_ADJECTIVE.match(text):
         seconds = parse_duration(f"{match['duration']} {match['unit']}s")
         return QuickCommand("timer", "", seconds) if seconds else None

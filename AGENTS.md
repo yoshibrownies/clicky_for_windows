@@ -94,3 +94,12 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
 - Pointer snap: `pointer_snap.py` moves a point to the centre of the small (under 200x80 px) control under it using Windows UI
   Automation (optional `comtypes`, lazy import; bounding rectangle only, never text; own thread, 0.3 s limit, raw point on any failure;
   `CLICKY_POINTER_SNAP=0` turns it off). Qt logical points are converted with the screen's `device_pixel_ratio`.
+- Doing things (Phase C): spoken quick commands (`quick_commands.py`: open app, timer, "remind me in N minutes", stop timer,
+  "apply it"/"cancel the change"/"undo that edit") are parsed exactly and run locally by `quick_actions.QuickActions` with no
+  model and no screenshot; `False` from the handler lets the model answer. Model-requested actions are `[DO:app|site|search|
+  timer|remind]` (`do_tags.py`, closed set, max 3) re-checked by `executor.Executor` (`from_model=True` refuses shells and admin
+  tools); every notice repeats what really happened, never a guess. File changes: `<edit path="…">full text</edit>` and
+  `[DELETE:path]` (`edit_tags.py`) only make a *proposal* in `file_edit.FileEditor` (off unless `CLICKY_EDIT_FOLDERS` lists
+  folders; diff on the card; applies only after a spoken yes; backup first in `%LOCALAPPDATA%\Clicky\backups`; delete goes to the
+  Recycle Bin; one undo; secret files, paths outside the folders and links out of them refused). `tests/test_injection.py` holds
+  the attack checks: extend it for any new side effect.

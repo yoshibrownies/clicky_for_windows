@@ -24,6 +24,7 @@ from clicky.config import BACKEND_LABELS, EFFORT_LEVELS, ConfigError, load_setti
 from clicky.controller import CompanionController, PointTarget
 from clicky.dns_fallback import install_dns_fallback
 from clicky.executor import Executor
+from clicky.file_edit import FileEditor
 from clicky.followup_chips import FollowUpChips
 from clicky.fonts import load_fonts
 from clicky.hotkey import VK_ESCAPE, HotkeyParseError, HotkeyPoller, KeyTapWatcher, PushToTalkEvent, parse_hotkey
@@ -508,7 +509,13 @@ def main() -> int:
 
     controller.goal_command.connect(handle_goal_command)
     controller.about_text = about_text(personal_store)
-    quick_actions = QuickActions(Executor())
+    edit_folders = [Path(folder) for folder in settings.edit_folders]
+    file_editor = FileEditor(
+        folders=edit_folders, backup_dir=Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Clicky" / "backups"
+    )
+    quick_actions = QuickActions(Executor(), editor=file_editor)
+    controller.edit_requested.connect(quick_actions.propose)
+    quick_actions.diff_ready.connect(lambda diff: add_card_text("code", diff))
     controller.quick_handler = quick_actions.handle
     quick_actions.notice.connect(overlay.show_notice)
     quick_actions.toast.connect(tray.show_toast)

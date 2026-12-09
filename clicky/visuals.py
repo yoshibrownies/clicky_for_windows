@@ -56,7 +56,7 @@ TAG_START_PATTERN = re.compile(r"\[([A-Z]{2,12}):")
 # They produce no visual events but are stripped from speech.
 TASK_TAG_NAMES = frozenset({"TASK", "PLAN", "CURRENT", "CHECK", "TASKDONE"})
 # Open/read tags (parsed by actions.py). No visual events; stripped from speech.
-ACTION_TAG_NAMES = frozenset({"OPEN", "READ", "DO"})
+ACTION_TAG_NAMES = frozenset({"OPEN", "READ", "DO", "DELETE"})
 KNOWN_TAG_NAMES = frozenset(
     {
         "POINT",
@@ -84,10 +84,13 @@ UNFINISHED_SCENE_BLOCK_PATTERN = re.compile(r"<scene\b.*$", re.DOTALL | re.IGNOR
 # Copy blocks hold text the person pastes: <copy label="..." how="run">exact text</copy>.
 COPY_BLOCK_PATTERN = re.compile(r"<copy\b([^>]*)>(.*?)</copy\s*>", re.DOTALL | re.IGNORECASE)
 UNFINISHED_COPY_BLOCK_PATTERN = re.compile(r"<copy\b.*$", re.DOTALL | re.IGNORECASE)
+# Edit blocks hold the complete new text of a file: <edit path="C:\full\path">text</edit> (edit_tags.py).
+EDIT_BLOCK_PATTERN = re.compile(r"<edit\b([^>]*)>(.*?)</edit\s*>", re.DOTALL | re.IGNORECASE)
+UNFINISHED_EDIT_BLOCK_PATTERN = re.compile(r"<edit\b.*$", re.DOTALL | re.IGNORECASE)
 PARTIAL_SCENE_OPENING_AT_END_PATTERN = re.compile(
-    r"<(?:s(?:c(?:e(?:n(?:e)?)?)?)?|c(?:o(?:p(?:y)?)?)?)?$", re.IGNORECASE
+    r"<(?:s(?:c(?:e(?:n(?:e)?)?)?)?|c(?:o(?:p(?:y)?)?)?|e(?:d(?:i(?:t)?)?)?)?$", re.IGNORECASE
 )
-FIRST_BLOCK_PATTERN = re.compile(r"<(?:scene|copy)\b", re.IGNORECASE)
+FIRST_BLOCK_PATTERN = re.compile(r"<(?:scene|copy|edit)\b", re.IGNORECASE)
 # The start of a tag still being streamed at the very end: "[", "[NO", "[NOTE".
 PARTIAL_TAG_START_AT_END_PATTERN = re.compile(r"\[[A-Z]*$")
 
@@ -159,6 +162,7 @@ def extract_scene_blocks(text: str) -> tuple[str, dict[str, str]]:
     without_blocks = COPY_BLOCK_PATTERN.sub(" ", without_blocks)
     without_blocks = UNFINISHED_SCENE_BLOCK_PATTERN.sub(" ", without_blocks)
     without_blocks = UNFINISHED_COPY_BLOCK_PATTERN.sub(" ", without_blocks)
+    without_blocks = UNFINISHED_EDIT_BLOCK_PATTERN.sub(" ", EDIT_BLOCK_PATTERN.sub(" ", without_blocks))
     return PARTIAL_SCENE_OPENING_AT_END_PATTERN.sub("", without_blocks), scenes
 
 

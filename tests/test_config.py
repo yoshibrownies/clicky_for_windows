@@ -106,3 +106,10 @@ def test_models_for_backend():
     assert models_for_backend("api") == AVAILABLE_MODELS
     assert models_for_backend("subscription") == SUBSCRIPTION_MODELS
     assert list(SUBSCRIPTION_MODELS) == ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
+
+
+def test_edit_folders_are_off_by_default_and_read_from_a_semicolon_list():
+    base = {"CLICKY_WORKER_URL": "https://example.workers.dev"}
+    assert load_settings(base).edit_folders == ()
+    listed = load_settings({**base, "CLICKY_EDIT_FOLDERS": "C:\notes; D:\\work ;;"})
+    assert listed.edit_folders == ("C:\notes", r"D:\work")

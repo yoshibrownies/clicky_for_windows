@@ -32,6 +32,7 @@ from clicky.motions import expand_motion
 from clicky.overlay import BuddyOverlay
 from clicky.personal import STYLES, PersonalCommand, PersonalStore, about_text, apply_command
 from clicky.playback import SpeechPlayer
+from clicky.pointer_snap import PointerSnapper, windows_element_rect_backend
 from clicky.reminder_timer import ReminderTimer
 from clicky.reminders import (
     SOURCES,
@@ -505,6 +506,9 @@ def main() -> int:
 
     controller.goal_command.connect(handle_goal_command)
     controller.about_text = about_text(personal_store)
+    pointer_snapper = PointerSnapper(windows_element_rect_backend())  # a no-op when comtypes is missing or disabled
+    controller.pointer_snapper = pointer_snapper
+    pointer_snapper.warm_up()  # the slow first-time setup happens now, not during an answer
 
     def handle_personal_command(command) -> None:
         notice = apply_command(personal_store, command)
@@ -537,6 +541,7 @@ def main() -> int:
         hotkey_poller.stop()
         escape_watcher.stop()
         reminder_timer.stop()
+        pointer_snapper.close()
         controller.shutdown()
         try:
             runner.run(services.aclose(), timeout=3)

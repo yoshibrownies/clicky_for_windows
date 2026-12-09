@@ -5,3 +5,4 @@ websockets>=13
 sounddevice>=0.5
 python-dotenv>=1.0
 kokoro-onnx>=0.6.1,<0.7
+comtypes>=1.4

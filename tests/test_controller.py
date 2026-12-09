@@ -2151,3 +2151,29 @@ def test_no_about_text_leaves_the_system_prompt_alone(qt_app, runner):
     wait_until(lambda: controller.state is CompanionState.RESPONDING)
 
     assert services.request_bodies[0]["system"] == COMPANION_SYSTEM_PROMPT
+
+
+def test_build_visual_plan_snaps_points_but_not_boxes():
+    from clicky.controller import build_visual_plan
+
+    calls = []
+
+    def snap(geometry, x, y):
+        calls.append((geometry, x, y))
+        return x + 7, y + 3
+
+    reply = "press it [POINT:640,360:save button] then [UNDERLINE:0,0,100,50] and finish [POINT:1280,720:done button]"
+    _, legacy, events = build_visual_plan(reply, [PRIMARY], snap=snap)
+    points = [event for event in events if event.kind == "point"]
+    assert len(calls) == 2 and all(call[0] == PRIMARY.geometry for call in calls)
+    assert points[0].point == (1024 + 7, 576 + 3)  # 640,360 in a 1600x900 image on a 2560x1440 screen
+    assert (legacy.global_x, legacy.global_y) == (2048 + 7, 1152 + 3)  # the last tag is the legacy point
+    underline = next(event for event in events if event.kind == "underline")
+    assert underline.box == (0, 0, 160, 80)  # boxes are never snapped
+
+
+def test_build_visual_plan_without_snap_is_unchanged():
+    from clicky.controller import build_visual_plan
+
+    _, _, events = build_visual_plan("press it [POINT:640,360:save button] ok", [PRIMARY])
+    assert [event.point for event in events if event.kind == "point"] == [(1024, 576)]

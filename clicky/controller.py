@@ -31,10 +31,11 @@ from clicky.conversation import ConversationHistory
 from clicky.file_reader import read_for_model
 from clicky.openai_client import build_openai_chat_request_body
 from clicky.personal import parse_personal_command
+from clicky.pointer_snap import PointerSnapper, snap_logical_point
 from clicky.pointing import parse_point_tag
 from clicky.prompts import COMPANION_SYSTEM_PROMPT, CUT_OFF_MARKER, REFUSAL_SPOKEN_REPLY
 from clicky.reminders import parse_goal_command
-from clicky.screens import ScreenCapture, map_image_point_to_screen
+from clicky.screens import ScreenCapture, ScreenGeometry, map_image_point_to_screen
 from clicky.skills import skills_text
 from clicky.tasks import TaskState, apply_task_update, parse_task_reply, step_back, task_context_text
 from clicky.visuals import extract_scene_blocks, first_block_start, heard_part, parse_visual_reply, visible_text
@@ -325,7 +326,9 @@ LEGACY_POINT_FRACTION = 0.9
 
 
 def build_visual_plan(
-    reply_text: str, screen_captures: Sequence[ScreenCapture]
+    reply_text: str,
+    screen_captures: Sequence[ScreenCapture],
+    snap: Callable[[ScreenGeometry, int, int], tuple[int, int]] | None = None,
 ) -> tuple[str, PointTarget | None, tuple[ScreenVisualEvent, ...]]:
     """Split a reply into spoken text, an immediate (end-of-reply) point, and timed screen events."""
     visual_reply = parse_visual_reply(reply_text)
@@ -370,6 +373,8 @@ def build_visual_plan(
             continue  # the model pointed outside the screenshot; drawing it would land in a screen corner
         if event.kind == "point" and event.point is not None:
             global_x, global_y = to_screen(capture, event.point)
+            if snap is not None:  # onto the small control under it (pointer_snap.py); never boxes
+                global_x, global_y = snap(capture.geometry, global_x, global_y)
             if event.fraction >= LEGACY_POINT_FRACTION and legacy_point is None:
                 legacy_point = PointTarget(global_x, global_y, event.label)
             else:
@@ -474,6 +479,7 @@ class CompanionController(QObject):
         self._holding_generation: int | None = None
         # The guided task in progress. GUI thread only: each turn gets a text copy (task_context_text) instead.
         self.task: TaskState | None = None
+        self.pointer_snapper: PointerSnapper | None = None  # set by the app; None = point at the raw coordinates
         self.about_text = (
             ""  # personal.about_text: name, style and notes, set by the app; goes in the extra prompt sections
         )
@@ -787,7 +793,9 @@ class CompanionController(QObject):
             if streaming.stop_reason == "refusal":
                 spoken_text, point_target = REFUSAL_SPOKEN_REPLY, None
             else:
-                spoken_text, point_target, visual_events = build_visual_plan(spoken_part, screen_captures)
+                spoken_text, point_target, visual_events = build_visual_plan(
+                    spoken_part, screen_captures, snap=self._snap_point
+                )
             if not spoken_text:
                 spoken_text = "here you go." if visual_events else "hmm, i don't have anything to say to that."
             return spoken_text, point_target, visual_events
@@ -1067,6 +1075,9 @@ class CompanionController(QObject):
         if self._is_current(generation):
             self._set_state(CompanionState.IDLE)
             self.goal_command.emit(command)
+
+    def _snap_point(self, geometry: ScreenGeometry, x: int, y: int) -> tuple[int, int]:
+        return snap_logical_point(self.pointer_snapper, geometry, x, y)
 
     @Slot(int, object)
     def _on_personal_heard(self, generation: int, command: object) -> None:

@@ -29,6 +29,7 @@ class ScreenGeometry:
     y: int
     width: int
     height: int
+    device_pixel_ratio: float = 1.0  # physical pixels per logical pixel (Windows display scaling)
 
     def contains(self, point_x: int, point_y: int) -> bool:
         return self.x <= point_x < self.x + self.width and self.y <= point_y < self.y + self.height
@@ -89,7 +90,13 @@ def map_image_point_to_screen(
 
 def geometry_of(screen: QScreen) -> ScreenGeometry:
     rect = screen.geometry()
-    return ScreenGeometry(x=rect.x(), y=rect.y(), width=rect.width(), height=rect.height())
+    return ScreenGeometry(
+        x=rect.x(),
+        y=rect.y(),
+        width=rect.width(),
+        height=rect.height(),
+        device_pixel_ratio=screen.devicePixelRatio() or 1.0,
+    )
 
 
 def capture_all_screens() -> list[ScreenCapture]:

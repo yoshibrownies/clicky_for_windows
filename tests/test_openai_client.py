@@ -120,3 +120,14 @@ async def test_stream_without_done_raises():
 
     with pytest.raises(ChatStreamError, match="ended"):
         await collect(handler)
+
+
+async def test_the_workers_daily_limit_is_a_plain_sentence():
+    message = "Clicky has used today's question allowance. It resets at midnight UTC."
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": {"type": "daily_limit", "message": message}})
+
+    with pytest.raises(ChatStreamError) as error_info:
+        await collect(handler)
+    assert str(error_info.value) == message

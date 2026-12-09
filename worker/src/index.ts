@@ -8,7 +8,16 @@
  *   POST /chat  → Anthropic Messages API (streaming)
  *   POST /tts   → ElevenLabs TTS API
  *   POST /chat-openai → OpenAI Chat Completions API (streaming); added by clicky-windows
+ *
+ * Added by clicky-windows: a daily cap in front of /chat, /chat-openai and /tts (see dailyCap.ts). The routes
+ * themselves are unchanged; the cap fails open if the counter is missing or unreachable.
  */
+import { DailyCounter } from "./dailyCounter.ts";
+import { cappedRoute, limitBody, ttsCharacters, type CappedRoute } from "./dailyCap.ts";
+
+export { DailyCounter };
+
+const CAP_TIMEOUT_MS = 2000;
 
 interface Env {
   ANTHROPIC_API_KEY: string;
@@ -17,6 +26,8 @@ interface Env {
   ASSEMBLYAI_API_KEY: string;
   // Optional: only needed when the app uses an OpenAI model.
   OPENAI_API_KEY?: string;
+  // Optional: without it there is no daily cap.
+  DAILY_COUNTER?: { idFromName(name: string): unknown; get(id: unknown): { fetch(request: Request): Promise<Response> } };
 }
 
 export default {
@@ -25,6 +36,12 @@ export default {
 
     if (request.method !== "POST") {
       return new Response("Method not allowed", { status: 405 });
+    }
+
+    const route = cappedRoute(url.pathname);
+    if (route !== null) {
+      const refusal = await checkDailyCap(request, env, route);
+      if (refusal !== null) return refusal;
     }
 
     try {
@@ -54,6 +71,28 @@ export default {
     return new Response("Not found", { status: 404 });
   },
 };
+
+/** A 429 response when today's allowance is used up, else null. Any failure of the counter lets the request through. */
+async function checkDailyCap(request: Request, env: Env, route: CappedRoute): Promise<Response | null> {
+  if (!env.DAILY_COUNTER) return null;
+  try {
+    const amount = route === "tts" ? ttsCharacters(await request.clone().text()) : 0;
+    const counter = env.DAILY_COUNTER.get(env.DAILY_COUNTER.idFromName("global"));
+    const answer = await Promise.race([
+      counter.fetch(new Request("https://counter/", { method: "POST", body: JSON.stringify({ route, amount }) })),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("counter timeout")), CAP_TIMEOUT_MS)),
+    ]);
+    const result = (await answer.json()) as { allowed: boolean; reason?: CappedRoute };
+    if (result.allowed) return null;
+    return new Response(limitBody(result.reason ?? route), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "3600" },
+    });
+  } catch (error) {
+    console.error("[daily cap] counter unreachable, letting the request through:", error);
+    return null;
+  }
+}
 
 async function handleChat(request: Request, env: Env): Promise<Response> {
   const body = await request.text();

@@ -21,6 +21,7 @@ from clicky.claude_client import (
     StreamFinished,
     TextDelta,
     _error_message_from_body,
+    failure_text,
 )
 
 FINISH_REASON_TO_STOP_REASON = {
@@ -76,7 +77,7 @@ async def stream_openai_chat(client: httpx.AsyncClient, chat_url: str, body: dic
             if response.status_code != 200:
                 error_text = (await response.aread()).decode("utf-8", errors="replace")
                 raise ChatStreamError(
-                    f"OpenAI request failed ({response.status_code}): {_error_message_from_body(error_text)}",
+                    failure_text("OpenAI", response.status_code, error_text),
                     status_code=response.status_code,
                 )
             async for raw_chunk in response.aiter_bytes():

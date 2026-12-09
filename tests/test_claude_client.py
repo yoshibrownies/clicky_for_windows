@@ -278,3 +278,31 @@ def test_caching_skips_an_empty_history_message():
         _caching_body([{"role": "user", "content": "hi"}, {"role": "assistant", "content": ""}])
     )
     assert str(cached).count("cache_control") == 1  # only the system prompt: an empty text block can't be cached
+
+
+DAILY_LIMIT_BODY = {
+    "error": {
+        "type": "daily_limit",
+        "message": "Clicky has used today's question allowance. It resets at midnight UTC.",
+    }
+}
+
+
+async def test_the_workers_daily_limit_is_a_plain_sentence_not_a_request_failure():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json=DAILY_LIMIT_BODY)
+
+    async with make_client(handler) as client:
+        with pytest.raises(ClaudeStreamError) as error_info:
+            await collect(client, {})
+    assert str(error_info.value) == DAILY_LIMIT_BODY["error"]["message"]
+    assert error_info.value.status_code == 429
+
+
+async def test_another_429_keeps_its_prefix():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": {"type": "rate_limit_error", "message": "slow down"}})
+
+    async with make_client(handler) as client:
+        with pytest.raises(ClaudeStreamError, match=r"Claude request failed \(429\): slow down"):
+            await collect(client, {})

@@ -3,7 +3,8 @@
   "private": true,
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "check": "node src/dailyCap.check.ts"
   },
   "devDependencies": {
     "wrangler": "^3.0.0"

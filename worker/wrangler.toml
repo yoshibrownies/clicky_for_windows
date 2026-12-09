@@ -4,3 +4,12 @@ compatibility_date = "2024-01-01"
 
 [vars]
 ELEVENLABS_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb"
+
+# Daily cap (clicky-windows): one counter object for the whole Worker. SQLite-backed so the free plan can use it.
+[[durable_objects.bindings]]
+name = "DAILY_COUNTER"
+class_name = "DailyCounter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DailyCounter"]

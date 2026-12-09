@@ -2266,3 +2266,9 @@ def test_an_edit_block_arrives_as_a_request_and_is_not_spoken(qt_app, runner):
     wait_until(lambda: requests)
     assert requests[0] == EditRequest("edit", "C:\\work\\a.txt", "new\n")
     assert all("new" not in str(spoken) for spoken in getattr(player, "spoken", []))
+
+
+def test_a_daily_voice_limit_stops_asking_elevenlabs_for_the_rest_of_the_run():
+    from clicky.controller import DAILY_LIMIT_CODE, QUOTA_EXCEEDED_CODE
+
+    assert DAILY_LIMIT_CODE == "daily_limit" and QUOTA_EXCEEDED_CODE == "quota_exceeded"

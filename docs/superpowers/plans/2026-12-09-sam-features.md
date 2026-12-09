@@ -83,7 +83,7 @@ a leaderboard. Reason: Clicky has no one else writing prompts against it; the of
   refusals and `file_reader` masking apply; editing a refused file type is refused.
 - C4 injection cases (18-lite) for C1–C3 as above.
 
-### Phase D: Worker (item 15)
+### Phase D: Worker (item 15) — BUILT, NOT DEPLOYED (checked locally with wrangler dev: 429 at request 601, tts at 60,001 chars)
 - Daily cap on the Worker: 600 `/chat` + `/chat-openai` requests and 60,000 `/tts` characters per UTC day, answered
   with HTTP 429 and a short body the app turns into one spoken/bubble line; fails open if the counter is unreachable.
   Counter in a Durable Object (as Sam did; free-plan friendly). Offline checks like Sam's `dailyCap.check.ts`.

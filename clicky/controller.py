@@ -101,6 +101,7 @@ class VisualPlan:
     has_audio: bool
 
 
+DAILY_LIMIT_CODE = "daily_limit"  # the Worker's own daily cap on /tts (worker/src/dailyCap.ts)
 QUOTA_EXCEEDED_CODE = "quota_exceeded"  # ElevenLabs' error code when the monthly credits are used up
 ELEVENLABS_QUOTA_USED_UP = "elevenlabs credits are used up"
 
@@ -931,7 +932,7 @@ class CompanionController(QObject):
                         except Exception as tts_error:
                             logger.warning("Text-to-speech failed: %s", tts_error)
                             speech_error = str(tts_error)
-                            if QUOTA_EXCEEDED_CODE in speech_error:
+                            if QUOTA_EXCEEDED_CODE in speech_error or DAILY_LIMIT_CODE in speech_error:
                                 self._skip_elevenlabs = True
                     else:
                         speech_task.cancel()

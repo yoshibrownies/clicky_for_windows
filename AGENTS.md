@@ -12,7 +12,7 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
 ## Rules
 - `worker/` is the upstream Worker plus two deliberate changes: an added `/chat-openai` route (OpenAI Chat
   Completions, `OPENAI_API_KEY` secret) and a free-plan-friendly `ELEVENLABS_VOICE_ID` in `wrangler.toml`. Leave the
-  upstream routes (`/chat`, `/tts`, `/transcribe-token`) unchanged. The Worker forwards no client headers.
+  upstream routes (`/chat`, `/tts`, `/transcribe-token`) unchanged. The one exception to "the Worker is upstream": `worker/src/dailyCap.ts` + `dailyCounter.ts` (a Durable Object, SQLite-backed) cap `/chat` + `/chat-openai` at 600 requests and `/tts` at 60,000 characters per UTC day, answering HTTP 429 `{error:{type:"daily_limit",message}}` (the app shows that message as is; a daily voice limit stops ElevenLabs for the run). It fails open if the counter is unbound, slow (2 s) or broken. Offline checks: `cd worker; npm run check`. The subscription backend never reaches the Worker, so it is not capped. Deploying needs Yoshi's yes. The Worker forwards no client headers.
 - Models: `gpt-*` go to `/chat-openai` (`openai_client.py`), everything else to `/chat` (`claude_client.py`). Both
   yield the same TextDelta/StreamFinished events; OpenAI finish reasons are mapped to Claude's stop-reason names.
 - Pay with (`CLICKY_BACKEND`, tray menu): `api` = the Worker routes above; `subscription` = the local `claude` CLI

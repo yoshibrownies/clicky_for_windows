@@ -169,6 +169,21 @@ def with_prompt_caching(body: dict) -> dict:
     return cached
 
 
+DAILY_LIMIT_ERROR_TYPE = "daily_limit"  # the Worker's own 429 (worker/src/dailyCap.ts): its message is for the user
+
+
+def failure_text(prefix: str, status_code: int, body_text: str) -> str:
+    """ "<prefix> failed (<status>): <message>", except the Worker's daily-limit 429, which is already a sentence."""
+    if status_code == 429:
+        try:
+            error_object = json.loads(body_text).get("error")
+        except (ValueError, AttributeError):
+            error_object = None
+        if isinstance(error_object, dict) and error_object.get("type") == DAILY_LIMIT_ERROR_TYPE:
+            return str(error_object.get("message") or "Clicky has used today's allowance.")
+    return f"{prefix} request failed ({status_code}): {_error_message_from_body(body_text)}"
+
+
 def _error_message_from_body(body_text: str) -> str:
     try:
         payload = json.loads(body_text)
@@ -192,7 +207,7 @@ async def stream_chat(client: httpx.AsyncClient, chat_url: str, body: dict) -> A
             if response.status_code != 200:
                 error_text = (await response.aread()).decode("utf-8", errors="replace")
                 raise ClaudeStreamError(
-                    f"Claude request failed ({response.status_code}): {_error_message_from_body(error_text)}",
+                    failure_text("Claude", response.status_code, error_text),
                     status_code=response.status_code,
                 )
             async for chunk in response.aiter_bytes():

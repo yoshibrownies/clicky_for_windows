@@ -10,6 +10,14 @@ by an agent, cheapest first. Run from the checkout you are verifying (a worktree
 venv: `$PY = C:\Users\yoshi\Downloads\clicky-windows\.venv\Scripts\python` (worktrees have no venv; set `PYTHONPATH` to the
 worktree root so its code is the one imported).
 
+## Setup (paste once per PowerShell session, from the checkout being verified)
+```powershell
+$PY = "C:\Users\yoshi\Downloads\clicky-windows\.venv\Scripts\python"
+$env:PYTHONPATH = (Get-Location).Path
+```
+Tested 2026-12-09 from a worktree: every command below runs as written and needs no Worker URL, keys or network
+(except the live probes in section 3).
+
 ## Isolation (read first)
 Clicky is single-instance (`QLockFile` `%TEMP%\clicky.lock`). **You cannot start a second copy beside the user's live one**, and
 you must never kill or restart it for a proof: the user's session is theirs. Everything below therefore runs offscreen in
@@ -36,7 +44,6 @@ the live app is behind: fine for offscreen proofs, relevant only if you claim th
 
 ### 1. Offscreen end to end (always; free)
 ```powershell
-$env:PYTHONPATH = (Get-Location).Path
 & $PY -m pytest -q -p no:cacheprovider                    # whole suite, ~1 min
 & $PY -m pytest -q -p no:cacheprovider tests/test_end_to_end.py tests/test_controller.py tests/test_gui_smoke.py
 & $PY -m ruff check clicky tests scripts ; & $PY -m ruff format --check clicky tests scripts
@@ -53,7 +60,7 @@ Write a reply with Clicky's tags to a file, then:
 ```
 It parses the reply with `visuals.parse_visual_reply`, feeds heading/note/step/formula events into a real `LessonCard`,
 waits 3 s for the timed reveal, grabs `card.png`, paints every `<scene name=...>` at mid-time to `scene-<name>.png`, and
-writes `report.txt` (events with fractions, card blocks, per-scene parse result). **Open the PNGs**: a report that
+writes `report.txt` (events with fractions, card title and blocks, per-scene parse result). It **exits 1** and says why for a missing reply file, a scene that fails to parse, or a reply that drew nothing, so a blank card can't pass; exit 0 still needs you to look at the PNGs. **Open the PNGs**: a report that
 says "parsed" with an empty card is a failure. Handles for tags: `[STEP:title|sub-line|sketch]`, `[CARD:title]`,
 `[ANIMATE:name]` + `<scene name="name">{json}</scene>` (see `clicky/prompts.py` for the full tag list and limits).
 

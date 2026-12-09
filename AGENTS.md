@@ -37,7 +37,9 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
   match `icons.ICON_NAMES` (tested). Stay general: no topic-specific icons or worked examples (Yoshi: "do not overfit");
   subject-specific drawings come from the model's own `path` sketches. Design: `docs/superpowers/specs/2026-11-07-illustrated-explanations-design.md`.
 - Voice: `CLICKY_VOICE=kokoro` (default) makes a WAV locally with Kokoro-82M (`kokoro_voice.py`, in a worker thread via
-  `WorkerServices.fetch_speech`; model from `scripts/download_kokoro.py`, never downloaded at run time; `kokoro_onnx`
+  `WorkerServices.fetch_speech`; model from `scripts/download_kokoro.py`, never downloaded at run time, looked for in
+  `%LOCALAPPDATA%\Clicky\models` then a packaged app's private copy of it (`private_model_dirs`: a download run from a
+  Claude desktop app session lands there, unseen by a double-clicked Clicky); `kokoro_onnx`
   imported lazily so tests don't need it). `CLICKY_VOICE=elevenlabs` uses the Worker's `/tts` MP3s. `VoiceOutput`
   (`system_voice.py`) plays either and falls back to Windows' own voice (Qt `QTextToSpeech`, word progress) when the
   voice can't be made; after `quota_exceeded` ElevenLabs isn't asked again until restart. Kokoro speaks sentence by

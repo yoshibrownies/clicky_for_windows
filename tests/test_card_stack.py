@@ -343,3 +343,18 @@ def test_stack_routes_a_waiting_ring_to_the_card_holding_the_placeholder(qt_app)
     assert not any(kind == "ring" for kind, _ in third.content_blocks())
     stack.fill_animation("roll", tiny_scene())
     assert second._blocks[-1].target is not None
+
+
+def test_stack_keep_out_reaches_existing_and_later_cards(qt_app):
+    stack = make_stack()
+    stack.add_note("first")
+    area = QRect(0, 0, 50, 50)
+    stack.set_keep_out(area)
+    assert stack.cards()[0]._keep_out == area
+    stack.open_card("second")
+    stack.add_note("x")
+    assert stack.cards()[1]._keep_out == area
+    stack.forget_marks()
+    assert all(card._keep_out == area for card in stack.cards())
+    stack.set_keep_out(None)
+    assert all(card._keep_out is None for card in stack.cards())

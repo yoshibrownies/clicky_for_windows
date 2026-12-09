@@ -42,6 +42,11 @@ MAX_MOTION_BODY = 600
 # Any [UPPERCASE:...] tag. Known kinds become events; unknown ones are still stripped from speech.
 TAG_PATTERN = re.compile(r"\[([A-Z]{2,12}):([^\[\]]*)\]")
 TAG_START_PATTERN = re.compile(r"\[([A-Z]{2,12}):")
+# Guided-task tags (parsed by tasks.py, which re-exports this set; defined here so visuals needs no import of tasks).
+# They produce no visual events but are stripped from speech.
+TASK_TAG_NAMES = frozenset({"TASK", "PLAN", "CURRENT", "CHECK", "TASKDONE"})
+# Open/read tags (parsed by actions.py). No visual events; stripped from speech.
+ACTION_TAG_NAMES = frozenset({"OPEN", "READ"})
 KNOWN_TAG_NAMES = frozenset(
     {
         "POINT",
@@ -55,6 +60,8 @@ KNOWN_TAG_NAMES = frozenset(
         "RING",
         *CARD_TEXT_TAGS,
         *MOTION_TAG_NAMES,
+        *TASK_TAG_NAMES,
+        *ACTION_TAG_NAMES,
     }
 )
 # Animation scenes are JSON (which needs square brackets), so they live in blocks rather than inline tags:
@@ -62,7 +69,13 @@ KNOWN_TAG_NAMES = frozenset(
 SCENE_BLOCK_PATTERN = re.compile(r"<scene\b([^>]*)>(.*?)</scene\s*>", re.DOTALL | re.IGNORECASE)
 SCENE_NAME_PATTERN = re.compile(r"""name\s*=\s*["']([^"'<>]{1,60})["']""", re.IGNORECASE)
 UNFINISHED_SCENE_BLOCK_PATTERN = re.compile(r"<scene\b.*$", re.DOTALL | re.IGNORECASE)
-PARTIAL_SCENE_OPENING_AT_END_PATTERN = re.compile(r"<(?:s(?:c(?:e(?:n(?:e)?)?)?)?)?$", re.IGNORECASE)
+# Copy blocks hold text the person pastes: <copy label="..." how="run">exact text</copy>.
+COPY_BLOCK_PATTERN = re.compile(r"<copy\b([^>]*)>(.*?)</copy\s*>", re.DOTALL | re.IGNORECASE)
+UNFINISHED_COPY_BLOCK_PATTERN = re.compile(r"<copy\b.*$", re.DOTALL | re.IGNORECASE)
+PARTIAL_SCENE_OPENING_AT_END_PATTERN = re.compile(
+    r"<(?:s(?:c(?:e(?:n(?:e)?)?)?)?|c(?:o(?:p(?:y)?)?)?)?$", re.IGNORECASE
+)
+FIRST_BLOCK_PATTERN = re.compile(r"<(?:scene|copy)\b", re.IGNORECASE)
 # The start of a tag still being streamed at the very end: "[", "[NO", "[NOTE".
 PARTIAL_TAG_START_AT_END_PATTERN = re.compile(r"\[[A-Z]*$")
 
@@ -113,8 +126,14 @@ def find_tags(text: str) -> list[_FoundTag]:
         search_from = close_index + 1
 
 
+def first_block_start(text: str) -> int:
+    """Index of the first "<scene" or "<copy" (any case): the spoken part ends there. -1 if none."""
+    match = FIRST_BLOCK_PATTERN.search(text)
+    return -1 if match is None else match.start()
+
+
 def extract_scene_blocks(text: str) -> tuple[str, dict[str, str]]:
-    """Remove <scene> blocks (and a half-streamed one at the end); return the remaining text and name -> JSON."""
+    """Remove <scene> and <copy> blocks (and a half-streamed one); return the remaining text and name -> JSON."""
     scenes: dict[str, str] = {}
 
     def keep(match: re.Match) -> str:
@@ -125,7 +144,9 @@ def extract_scene_blocks(text: str) -> tuple[str, dict[str, str]]:
         return " "
 
     without_blocks = SCENE_BLOCK_PATTERN.sub(keep, text)
+    without_blocks = COPY_BLOCK_PATTERN.sub(" ", without_blocks)
     without_blocks = UNFINISHED_SCENE_BLOCK_PATTERN.sub(" ", without_blocks)
+    without_blocks = UNFINISHED_COPY_BLOCK_PATTERN.sub(" ", without_blocks)
     return PARTIAL_SCENE_OPENING_AT_END_PATTERN.sub("", without_blocks), scenes
 
 

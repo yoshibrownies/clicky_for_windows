@@ -296,3 +296,42 @@ def test_using_the_card_holds_off_the_fade(qt_app):
         assert card.isVisible()
     finally:
         card.close()
+
+
+def test_card_glides_out_of_a_keep_out_area(qt_app):
+    card = make_card()
+    try:
+        card.add_note("hello")
+        area = QRect(card.x() + 220, card.y() + 60, 120, 24)
+        assert overlaps(card, area)
+        card.set_keep_out(area)
+        pump(0.5)
+        assert not overlaps(card, area)
+    finally:
+        card.close()
+
+
+def test_forget_marks_leaves_the_keep_out_in_force(qt_app):
+    available = QApplication.primaryScreen().availableGeometry()
+    card = make_card()
+    try:
+        area = QRect(available.right() - 120, available.top() + 100, 100, 24)  # where the card usually docks
+        card.set_keep_out(area)
+        card.forget_marks()
+        card.add_note("hello")
+        assert not overlaps(card, area)
+    finally:
+        card.close()
+
+
+def test_clearing_the_keep_out_removes_it(qt_app):
+    available = QApplication.primaryScreen().availableGeometry()
+    card = make_card()
+    try:
+        area = QRect(available.right() - 120, available.top() + 100, 100, 24)
+        card.set_keep_out(area)
+        card.set_keep_out(None)
+        card.add_note("hello")
+        assert overlaps(card, area)  # the usual top-right spot is fine again
+    finally:
+        card.close()

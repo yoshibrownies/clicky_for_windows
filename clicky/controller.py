@@ -22,16 +22,19 @@ from typing import Protocol
 
 from PySide6.QtCore import QObject, Signal, Slot
 
+from clicky.actions import parse_actions
 from clicky.async_runner import AsyncRunner
 from clicky.audio_capture import compute_audio_level
 from clicky.claude_client import ChatStreamEvent, StreamFinished, TextDelta, build_chat_request_body
 from clicky.config import is_openai_model
 from clicky.conversation import ConversationHistory
+from clicky.file_reader import read_for_model
 from clicky.openai_client import build_openai_chat_request_body
 from clicky.pointing import parse_point_tag
 from clicky.prompts import COMPANION_SYSTEM_PROMPT, CUT_OFF_MARKER, REFUSAL_SPOKEN_REPLY
 from clicky.screens import ScreenCapture, map_image_point_to_screen
-from clicky.visuals import extract_scene_blocks, heard_part, parse_visual_reply, visible_text
+from clicky.tasks import TaskState, apply_task_update, parse_task_reply, step_back, task_context_text
+from clicky.visuals import extract_scene_blocks, first_block_start, heard_part, parse_visual_reply, visible_text
 
 logger = logging.getLogger(__name__)
 
@@ -279,9 +282,13 @@ class _ReleaseMarker:
 
     screen_captures: tuple[ScreenCapture, ...]
     question_ended_at: float  # monotonic time of the release: the answer deadline counts from here
+    context: str = ""  # the task note for this turn, built on the GUI thread at the release
 
 
 NOTHING_HEARD_MESSAGE = "didn't catch that — hold the keys while you talk."
+
+# What the task panel's step buttons ask, as if the user had typed it. Back also moves the task one step back first.
+STEP_COMMAND_TEXTS = {"done": "done", "repeat": "say that step again", "back": "go back a step"}
 
 
 def resolve_point_target(reply_text: str, screen_captures: Sequence[ScreenCapture]) -> tuple[str, PointTarget | None]:
@@ -395,10 +402,13 @@ class CompanionController(QObject):
     interrupted = Signal()  # the current reply was cut short: drop its pending visuals without showing them
     notice = Signal(str)  # short message shown in the bubble (errors, "didn't catch that")
     scene_arrived = Signal(str, str)  # (name, scene JSON): a scene block that finished streaming after the reply
+    task_changed = Signal(object)  # TaskState | None: the guided task moved, started or ended
+    actions_ready = Signal(object)  # tuple[Action, ...]: a finished reply's copy/open/read buttons (never empty)
 
     # Internal: emitted from the asyncio thread, delivered on the GUI thread.
     _reply_ready = Signal(object)
     _scene_streamed = Signal(int, str, str)  # generation, name, scene JSON
+    _reply_text_complete = Signal(int, str)  # generation, the whole streamed reply (for its action buttons)
     _reply_complete = Signal(int, float)  # generation, monotonic time the stream ended
     _holding_line = Signal(int)  # generation: the deadline came with no full sentence yet
     _too_slow = Signal(int)  # generation: still no full sentence HOLDING_ANSWER_SECONDS after the holding line
@@ -451,8 +461,11 @@ class CompanionController(QObject):
         self._answer_timing: _AnswerTiming | None = None
         # The generation whose holding line may still be playing (stopped before its answer plays).
         self._holding_generation: int | None = None
+        # The guided task in progress. GUI thread only: each turn gets a text copy (task_context_text) instead.
+        self.task: TaskState | None = None
 
         self._reply_ready.connect(self._on_reply_ready)
+        self._reply_text_complete.connect(self._on_reply_text_complete)
         self._holding_line.connect(self._on_holding_line)
         self._too_slow.connect(self._on_too_slow)
         self._clip_ready.connect(self._on_clip_ready)
@@ -511,31 +524,74 @@ class CompanionController(QObject):
         except Exception:
             logger.exception("Screen capture failed; continuing without screenshots")
             screen_captures = ()
-        self._runner.call_soon(self._audio_queue.put_nowait, _ReleaseMarker(screen_captures, question_ended_at))
+        release_marker = _ReleaseMarker(screen_captures, question_ended_at, task_context_text(self.task))
+        self._runner.call_soon(self._audio_queue.put_nowait, release_marker)
         self._audio_queue = None
         self._set_state(CompanionState.PROCESSING)
 
     @Slot(str)
     def ask_typed(self, text: str) -> None:
-        """Answer a question given as text (a follow-up chip): same pipeline, no microphone or transcription."""
+        """Answer a question given as text (a follow-up chip, a step button): same pipeline, no microphone or
+        transcription."""
         text = " ".join(text.split())
         if not text:
             return
+        generation, screen_captures, question_ended_at = self._start_typed_turn(text)
+        self._interaction_future = self._runner.submit(
+            self._run_typed_interaction(
+                generation, text, screen_captures, question_ended_at, context=task_context_text(self.task)
+            )
+        )
+
+    @Slot(str)
+    def read_and_ask(self, path_text: str) -> None:
+        """The task panel's Read (or a file/folder chosen there): read it for the model, then answer with the report.
+
+        Works like `ask_typed`; the file is read on the runner loop in a worker thread, and the history keeps only a
+        one-line summary of what was read, never the contents."""
+        path_text = path_text.strip()
+        if not path_text:
+            return
+        generation, screen_captures, question_ended_at = self._start_typed_turn(f"reading {path_text}…")
+        self._interaction_future = self._runner.submit(
+            self._run_read_interaction(
+                generation, path_text, screen_captures, question_ended_at, task_context_text(self.task)
+            )
+        )
+
+    @Slot(str)
+    def handle_step_command(self, kind: str) -> None:
+        """A step button on the task panel ("done" | "repeat" | "back"). Ignored without a task in progress.
+
+        Back moves the task one step back here first, so the turn's task note already names that step; Done and
+        Repeat change nothing locally (the model decides whether the step is done)."""
+        text = STEP_COMMAND_TEXTS.get(kind)
+        if text is None or self.task is None or self.task.finished:
+            return
+        if kind == "back":
+            self._set_task(step_back(self.task))
+        self.ask_typed(text)
+
+    def end_task(self) -> None:
+        """Close the guided task (the panel's x, tray Forget)."""
+        self._set_task(None)
+
+    def _start_typed_turn(self, shown_transcript: str) -> tuple[int, tuple[ScreenCapture, ...], float]:
+        """Start a turn without the microphone: interrupt anything in progress, show `shown_transcript`, and capture
+        the screens. Returns the turn's generation, screenshots and question-ended time."""
         self._abort_current_interaction()
         question_ended_at = self._question_ended_at = self._monotonic()
         self._generation += 1
         generation = self._generation
         self._set_state(CompanionState.PROCESSING)
-        self.transcript_changed.emit(text)
+        self.transcript_changed.emit(shown_transcript)
         self.reply_text_changed.emit("")
         try:
             screen_captures = tuple(self._capture_screens())
         except Exception:
             logger.exception("Screen capture failed; continuing without screenshots")
             screen_captures = ()
-        self._interaction_future = self._runner.submit(
-            self._run_typed_interaction(generation, text, screen_captures, question_ended_at)
-        )
+        return generation, screen_captures, question_ended_at
 
     @Slot()
     def handle_push_to_talk_cancelled(self) -> None:
@@ -554,9 +610,11 @@ class CompanionController(QObject):
         return True
 
     def forget(self) -> None:
-        """Tray "Forget": clear the history, including the answer being spoken right now (saved only once heard)."""
+        """Tray "Forget": clear the history, including the answer being spoken right now (saved only once heard), and
+        end the guided task."""
         self._speaking_reply = None
         self.history.clear()
+        self.end_task()
 
     @Slot(str)
     def handle_voice_failed(self, message: str) -> None:
@@ -615,6 +673,7 @@ class CompanionController(QObject):
                 if isinstance(queued_item, _ReleaseMarker):
                     screen_captures = queued_item.screen_captures
                     question_ended_at = queued_item.question_ended_at
+                    context = queued_item.context
                     break
                 await session.send_audio(queued_item)
 
@@ -626,7 +685,7 @@ class CompanionController(QObject):
                 return
             self._partial_transcript.emit(generation, transcript)
 
-            await self._respond(generation, transcript, screen_captures, question_ended_at)
+            await self._respond(generation, transcript, screen_captures, question_ended_at, context=context)
         except asyncio.CancelledError:
             raise
         except Exception as interaction_error:
@@ -642,8 +701,13 @@ class CompanionController(QObject):
         transcript: str,
         screen_captures: Sequence[ScreenCapture],
         question_ended_at: float,
+        context: str = "",
+        remembered_transcript: str | None = None,
     ) -> None:
         """Ask the model, speak and show the answer. Shared by spoken and typed (follow-up chip) questions.
+
+        `context` (the task note, a file report) goes after the transcript in this turn's user message only, so the
+        system prompt stays fixed and the history keeps just the transcript, or `remembered_transcript` instead.
 
         Speech comes before the <scene> blocks, so the spoken part is complete at the first "<scene" (or at the end
         of the stream). The voice is fetched then and the reply played as soon as it is ready, while the scene
@@ -663,8 +727,9 @@ class CompanionController(QObject):
             system_prompt=COMPANION_SYSTEM_PROMPT,
             history_messages=self.history.as_messages(),
             screenshots=[(capture.jpeg_bytes, capture.label) for capture in screen_captures],
-            user_transcript=transcript,
+            user_transcript=transcript if not context else f"{transcript}\n\n{context}",
         )
+        history_transcript = remembered_transcript or transcript
         streaming = _StreamingReply()
         spoken_part_complete = asyncio.Event()
 
@@ -680,7 +745,7 @@ class CompanionController(QObject):
                     if isinstance(stream_event, TextDelta):
                         streaming.text += stream_event.text
                         if streaming.scene_start is None:
-                            scene_start = streaming.text.lower().find("<scene")
+                            scene_start = first_block_start(streaming.text)
                             if scene_start >= 0:
                                 streaming.scene_start = scene_start
                                 spoken_part_complete.set()
@@ -730,7 +795,7 @@ class CompanionController(QObject):
                     speech_audio,
                     speech_error,
                     visual_events,
-                    transcript=transcript,
+                    transcript=history_transcript,
                     remembered_text=extract_scene_blocks(spoken_part)[0],
                     remember=streaming.stop_reason != "refusal",
                     spoken_part_at=spoken_part_at,
@@ -848,6 +913,8 @@ class CompanionController(QObject):
                 ignored_text = extract_scene_blocks(streaming.text[streaming.scene_start :])[0].strip()
                 if ignored_text:
                     logger.debug("Ignoring text after the first scene block: %r", ignored_text[:200])
+            # The copy blocks and OPEN/READ tags come from the whole reply (copy blocks follow the speech).
+            self._reply_text_complete.emit(generation, "" if streaming.stop_reason == "refusal" else streaming.text)
             self._reply_complete.emit(generation, self._monotonic())
             if later_clips_task is not None:
                 await later_clips_task  # the rest of the voice, one sentence clip at a time
@@ -907,14 +974,45 @@ class CompanionController(QObject):
         return True
 
     async def _run_typed_interaction(
-        self, generation: int, text: str, screen_captures: tuple[ScreenCapture, ...], question_ended_at: float
+        self,
+        generation: int,
+        text: str,
+        screen_captures: tuple[ScreenCapture, ...],
+        question_ended_at: float,
+        context: str = "",
     ) -> None:
         try:
-            await self._respond(generation, text, screen_captures, question_ended_at)
+            await self._respond(generation, text, screen_captures, question_ended_at, context=context)
         except asyncio.CancelledError:
             raise
         except Exception as interaction_error:
             logger.exception("Typed interaction failed")
+            self._interaction_failed.emit(generation, str(interaction_error))
+
+    async def _run_read_interaction(
+        self,
+        generation: int,
+        path_text: str,
+        screen_captures: tuple[ScreenCapture, ...],
+        question_ended_at: float,
+        task_context: str,
+    ) -> None:
+        """Read the file in a worker thread (blocking I/O stays off the loop), then answer with its report."""
+        try:
+            report = await asyncio.to_thread(read_for_model, path_text)
+            context = report.text if not task_context else f"{report.text}\n\n{task_context}"
+            await self._respond(
+                generation,
+                f"(you asked to read {path_text})",
+                screen_captures,
+                question_ended_at,
+                context=context,
+                remembered_transcript=f"(read {path_text}: {report.summary})",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as interaction_error:
+            logger.exception("Read interaction failed")
             self._interaction_failed.emit(generation, str(interaction_error))
 
     # ----- results back on the GUI thread -----
@@ -951,6 +1049,15 @@ class CompanionController(QObject):
     def _on_scene_streamed(self, generation: int, name: str, scene_json: str) -> None:
         if self._is_current(generation):
             self.scene_arrived.emit(name, scene_json)
+
+    @Slot(int, str)
+    def _on_reply_text_complete(self, generation: int, reply_text: str) -> None:
+        """The reply finished streaming: offer its copy/open/read buttons. An interrupted reply's never appear."""
+        if not self._is_current(generation):
+            return
+        actions = parse_actions(reply_text)
+        if actions:
+            self.actions_ready.emit(actions)
 
     @Slot(int, float)
     def _on_reply_complete(self, generation: int, completed_at: float) -> None:
@@ -1024,6 +1131,11 @@ class CompanionController(QObject):
     def _on_reply_ready(self, reply: CompanionReply) -> None:
         if not self._is_current(reply.generation):
             return
+        if reply.remember:
+            # From the spoken part only, so task tags after a deadline cut are lost with the cut, like other tags.
+            update = parse_task_reply(reply.remembered_text)
+            if not update.is_empty():
+                self._set_task(apply_task_update(self.task, update))
         if self._holding_generation == reply.generation:
             # The holding line may still be playing. Stop it now, while still PROCESSING: the "finished" a player
             # reports for it must not end (and save) the answer that starts below.
@@ -1084,6 +1196,11 @@ class CompanionController(QObject):
         if new_state is not self.state:
             self.state = new_state
             self.state_changed.emit(new_state.value)
+
+    def _set_task(self, new_task: TaskState | None) -> None:
+        if new_task != self.task:
+            self.task = new_task
+            self.task_changed.emit(new_task)
 
     def _stop_microphone(self) -> None:
         microphone, self._microphone = self._microphone, None

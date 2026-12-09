@@ -337,3 +337,134 @@ def test_prompt_3d_limits_match_the_parser():
     lowered = COMPANION_SYSTEM_PROMPT.lower()
     assert f"{MAX_SURFACES} surfaces" in lowered
     assert f"up to {MAX_POLYGON_POINTS} points" in lowered
+
+
+def test_prompt_task_limits_match_the_parser():
+    from clicky.actions import MAX_COPIES, MAX_COPY_TEXT, MAX_OPENS, MAX_READS
+    from clicky.tasks import (
+        MAX_CHECK_TEXT,
+        MAX_PLAN_STEP_TEXT,
+        MAX_PLAN_STEPS,
+        MAX_TASK_GOAL,
+        MAX_TASKDONE_TEXT,
+        MIN_PLAN_STEPS,
+    )
+
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    for phrase in (
+        f"a plan of {MIN_PLAN_STEPS} to {MAX_PLAN_STEPS} steps",
+        f"each under {MAX_PLAN_STEP_TEXT} characters",
+        f"up to {MAX_COPIES} copy blocks",
+        f"up to {MAX_OPENS} open buttons",
+        f"up to {MAX_READS} reads",
+        f"up to {MAX_COPY_TEXT} characters",
+        f"goal under {MAX_TASK_GOAL} characters",
+        f"check under {MAX_CHECK_TEXT} characters",
+        f"wrap-up under {MAX_TASKDONE_TEXT} characters",
+    ):
+        assert phrase in lowered, phrase
+
+
+def test_prompt_teaches_every_task_and_action_tag_with_an_example():
+    for tag in ("[TASK:", "[PLAN:", "[CURRENT:", "[CHECK:", "[OPEN:", "[READ:", "<copy "):
+        assert COMPANION_SYSTEM_PROMPT.count(tag) >= 2, f"{tag} needs a rule and an example"
+    assert "[TASKDONE:" in COMPANION_SYSTEM_PROMPT and "[READ:?]" in COMPANION_SYSTEM_PROMPT
+
+
+def test_task_examples_parse_and_follow_the_task_shape():
+    from clicky.tasks import parse_task_reply
+    from clicky.visuals import parse_visual_reply
+
+    task_examples = [ex for ex in _prompt_examples() if "[TASK:" in ex or "[CURRENT:" in ex]
+    assert len(task_examples) >= 2
+    assert any("[TASK:" in ex for ex in task_examples) and any("[TASK:" not in ex for ex in task_examples)
+    for ex in task_examples:
+        update = parse_task_reply(ex)
+        assert update.current is not None and update.check
+        assert "[STEP:" not in ex and "[FOLLOWUP:" not in ex
+        reply = parse_visual_reply(ex)
+        assert any(e.kind in ("point", "circle", "underline") for e in reply.events)
+        sentences = [part for part in re.split(r"[.?!]\s", reply.spoken_text) if part.strip()]
+        assert 1 <= len(sentences) <= 3, (len(sentences), ex[:60])  # a task turn is one step, briefly
+
+
+def test_examples_use_copy_open_and_read_and_copy_blocks_come_last():
+    from clicky.actions import parse_actions
+    from clicky.visuals import extract_scene_blocks, first_block_start
+
+    examples = _prompt_examples()
+    assert {a.kind for ex in examples for a in parse_actions(ex)} == {"copy", "open", "read"}
+    copied = [ex for ex in examples if "<copy" in ex]
+    assert copied
+    for ex in copied:
+        start = first_block_start(ex)
+        assert extract_scene_blocks(ex[start:])[0].strip() == "", ex[:60]  # only blocks after the first one
+
+
+def test_example_copy_text_is_never_spoken_and_targets_are_full_paths_or_links():
+    from clicky.actions import CHOOSE_TARGET, parse_actions, safe_local_path
+    from clicky.visuals import parse_visual_reply
+
+    for ex in _prompt_examples():
+        spoken = parse_visual_reply(ex).spoken_text
+        for action in parse_actions(ex):
+            if action.kind == "copy":
+                assert action.payload not in spoken and action.how in ("run", "add", "replace", "paste")
+            elif action.kind == "read":
+                assert action.payload == CHOOSE_TARGET or safe_local_path(action.payload) is not None
+            else:
+                target = action.payload
+                assert target.startswith(("https://", "ms-settings:")) or safe_local_path(target) is not None
+
+
+def test_prompt_keeps_exact_text_out_of_speech_and_states_the_exception():
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    assert "never spoken or spelled out" in lowered and "4 to 8 sentences" in lowered
+    assert "never say it worked without naming what you see" in lowered
+    explain = next(line for line in lowered.splitlines() if "4 to 8 sentences" in line)
+    draw = next(line for line in lowered.splitlines() if line.startswith("draw throughout"))
+    assert "guided task" in explain and "guided task" in draw  # the exception sits next to both rules
+
+
+def test_prompt_explains_the_task_note_file_reports_and_panel_buttons():
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    for phrase in (
+        "(clicky's note, not said by the user) task in progress",
+        "(you asked to read",
+        "say that step again",
+        "go back a step",
+        "hidden:",
+        "start with a drive letter",
+    ):
+        assert phrase in lowered, phrase
+
+
+def test_card_followup_and_step_rules_state_the_guided_task_exception():
+    lines = COMPANION_SYSTEM_PROMPT.lower().splitlines()
+    card_header = next(line for line in lines if line.startswith("your lesson card"))
+    followup = next(line for line in lines if line.startswith("- [followup:"))
+    step = next(line for line in lines if line.startswith("- [step:"))
+    for rule in (card_header, followup, step):
+        assert "guided task" in rule, rule[:40]
+    assert "[plan]" in step and "no steps" in step
+
+
+def test_task_section_covers_back_shell_panel_and_paths():
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    section = lowered[lowered.index("helping the user do things:") : lowered.index("animations (they play")]
+    for phrase in (
+        "give it again with its [check]",  # step_back clears the check, so the model must resend it
+        "windows powershell if you can't tell",
+        "the task panel is hidden from your screenshots",
+        "tags at the start, as always",
+        "%localappdata%",
+        "open only things that already exist",
+        "ask to read its folder first ([read:?] or its full path)",
+    ):
+        assert phrase in section, phrase
+
+
+def test_task_examples_stay_general():
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    for word in ("mcp", "model context protocol", "claude_desktop", "claude desktop"):
+        assert word not in lowered, word

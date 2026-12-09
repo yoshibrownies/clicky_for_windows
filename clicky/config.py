@@ -29,12 +29,14 @@ AVAILABLE_MODELS = {
 # Who pays for answers. "api": the Worker's API keys (per-question credits). "subscription": the local `claude` CLI,
 # signed in with Yoshi's Claude plan (claude_cli_client.py), so no API credits. Claude models only there.
 BACKENDS = ("api", "subscription")
-DEFAULT_BACKEND = "api"
+DEFAULT_BACKEND = "subscription"
 # Tray "Pay with" menu.
 BACKEND_LABELS = {"subscription": "Subscription (no API credits)", "api": "API key"}
+# Sonnet first: it is what switching to this backend picks, and Opus with screenshots often misses the 14 s mark
+# (controller.ACT_BY_SECONDS), which makes the Windows voice speak instead of Kokoro.
 SUBSCRIPTION_MODELS = {
-    "claude-opus-5-5": "Claude Opus 5.5",
     "claude-sonnet-5-5": "Claude Sonnet 5.5",
+    "claude-opus-5-5": "Claude Opus 5.5",
     "claude-haiku-5-5": "Claude Haiku 5.5",
 }
 
@@ -118,7 +120,9 @@ def load_settings(environment: Mapping[str, str]) -> Settings:
         backend=backend,
         worker_base_url=worker_url,
         hotkey=_read_value(environment, "CLICKY_HOTKEY", DEFAULT_HOTKEY).lower(),
-        model=_read_value(environment, "CLICKY_MODEL", DEFAULT_MODEL),
+        model=_read_value(
+            environment, "CLICKY_MODEL", next(iter(SUBSCRIPTION_MODELS)) if backend == "subscription" else DEFAULT_MODEL
+        ),
         effort=effort,
         voice_engine=voice_engine,
         kokoro_voice=_read_value(environment, "CLICKY_KOKORO_VOICE", DEFAULT_KOKORO_VOICE),

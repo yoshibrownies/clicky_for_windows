@@ -6,7 +6,9 @@ from clicky.app import choose_model_for_backend, install_exception_logging, mask
 
 
 def test_choose_model_for_backend():
-    assert choose_model_for_backend("subscription", "gpt-6.1-terra") == "claude-opus-5-5"
+    # Sonnet, not Opus: Opus with screenshots often passes the 14 s mark, which hands the answer to the Windows voice.
+    assert choose_model_for_backend("subscription", "gpt-6.1-terra") == "claude-sonnet-5-5"
+    assert choose_model_for_backend("subscription", "claude-opus-5-5") == "claude-opus-5-5"
     assert choose_model_for_backend("subscription", "claude-haiku-5-5") == "claude-haiku-5-5"
     assert choose_model_for_backend("api", "claude-sonnet-5-5") == "gpt-6.1-terra"
     assert choose_model_for_backend("api", "gpt-6-luna") == "gpt-6-luna"
@@ -107,6 +109,66 @@ def test_clear_all_clears_every_card_and_link(qt_app):
     finally:
         stack.close()
         layer.close_all()
+
+
+def _clear_fakes():
+    calls = []
+
+    class Fake:
+        def __init__(self, name, visible=False):
+            self.name, self.visible = name, visible
+
+        def clear(self):
+            calls.append(self.name)
+
+        cancel = dismiss_bubble = hide_options = release_guide = forget_marks = clear
+
+        def is_visible(self):
+            return False
+
+        def visible_windows(self):
+            return []
+
+        def isVisible(self):  # noqa: N802 (mirrors Qt)
+            return self.visible
+
+        has_bubble = False
+
+    class FakePanel(Fake):
+        def __init__(self, visible=False, task=False):
+            super().__init__("panel", visible)
+            self.task = task
+
+        def clear_loose(self):
+            calls.append("panel.clear_loose")
+
+        def has_task(self):
+            return self.task
+
+    return calls, Fake, FakePanel
+
+
+def test_clear_all_clears_the_panels_loose_items_only():
+    from clicky.app import build_clear_controls
+
+    calls, Fake, FakePanel = _clear_fakes()
+    fakes = [Fake(name) for name in ("director", "layer", "cards", "chips", "overlay")]
+    clear_all, _visible = build_clear_controls(*fakes, panel=FakePanel())
+    clear_all()
+    assert "panel.clear_loose" in calls
+
+
+def test_a_panel_with_a_task_is_not_something_to_clear():
+    from clicky.app import build_clear_controls
+
+    _calls, Fake, FakePanel = _clear_fakes()
+    fakes = [Fake(name) for name in ("director", "layer", "cards", "chips", "overlay")]
+    _clear, visible = build_clear_controls(*fakes, panel=FakePanel(visible=True, task=True))
+    assert not visible()
+    _clear, visible = build_clear_controls(*fakes, panel=FakePanel(visible=True, task=False))
+    assert visible()
+    _clear, visible = build_clear_controls(*fakes)  # no panel: as before
+    assert not visible()
 
 
 def test_chips_sit_under_the_last_card(qt_app):

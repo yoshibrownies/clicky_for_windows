@@ -262,6 +262,44 @@ def test_clear_all_reaches_every_visual_and_reports_visibility(qt_app):
     assert not something_visible()
 
 
+def test_panel_area_reaches_the_card_stack_keep_out(qt_app):
+    from PySide6.QtCore import QRect
+
+    from clicky.card_stack import CardStack
+    from clicky.task_panel import TaskPanel
+
+    panel, cards = TaskPanel(), CardStack()
+    received = []
+    cards.set_keep_out = received.append  # what app.main connects the panel's area to
+    try:
+        panel.area_changed.connect(cards.set_keep_out)
+        panel.area_changed.emit(QRect(1, 2, 3, 4))
+        panel.area_changed.emit(None)
+        assert received == [QRect(1, 2, 3, 4), None]
+    finally:
+        panel.close()
+        cards.close()
+
+
+def test_app_main_wires_the_task_panel():
+    import inspect
+
+    import clicky.app as app
+
+    source = inspect.getsource(app.main)
+    for line in (
+        "panel.step_command.connect(controller.handle_step_command)",
+        "controller.task_changed.connect(panel.set_task)",
+        "controller.actions_ready.connect(panel.set_actions)",
+        "panel.read_requested.connect(controller.read_and_ask)",
+        "panel.task_closed.connect(controller.end_task)",
+        "panel.area_changed.connect(cards.set_keep_out)",
+        "panel.appeared.connect(overlay.raise_)",
+        "panel=panel",
+    ):
+        assert line in source
+
+
 def test_overlay_guide_mode_follows_the_pen_then_returns(qt_app):
     from clicky.overlay import BuddyOverlay
 

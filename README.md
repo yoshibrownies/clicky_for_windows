@@ -53,6 +53,8 @@ Open `.env` and set `CLICKY_WORKER_URL` to your Worker URL. That's the only requ
 ```bash
 .venv\Scripts\python scripts\download_kokoro.py
 ```
+Run it in a normal terminal. A terminal inside the Claude desktop app (a packaged app) saves new AppData files in that
+app's private copy instead; Clicky still finds them there, but they go if that app is reset or uninstalled.
 Kokoro runs on your CPU: free, no monthly limit, works offline. Pick another voice with `CLICKY_KOKORO_VOICE`
 (e.g. `am_michael`, `bf_emma`). To use ElevenLabs instead (uses its monthly credits), set `CLICKY_VOICE=elevenlabs`.
 If the chosen voice can't speak, Windows' own voice says the answer.
@@ -116,7 +118,7 @@ Settings in `.env`:
 | `CLICKY_HOTKEY` | `win+alt` | e.g. `right_ctrl`, `ctrl+win`, `f13`. Names: ctrl, alt, shift, win, left_/right_ variants, f13 to f24 |
 | `CLICKY_MODEL` | `gpt-6.1-terra` | `gpt-6.1-sol` (smartest) or `gpt-6-luna` (cheapest). Any `gpt-*` model goes to OpenAI. Claude (`claude-opus-5-5`, `claude-sonnet-5-5`) works if the Worker's Anthropic key is valid; hidden from the tray until then |
 | `CLICKY_EFFORT` | `medium` | `low` replies fastest; `high` thinks longest (slower, pricier). Also the tray's Thinking menu |
-| `CLICKY_BACKEND` | `api` | `subscription` answers through the `claude` CLI on your Claude plan (no API credits, Claude models only). Also the tray's Pay with menu |
+| `CLICKY_BACKEND` | `subscription` | `subscription` answers through the `claude` CLI on your Claude plan (no API credits, Claude models only). Also the tray's Pay with menu |
 
 **Cost:** each question sends one compressed screenshot per monitor (≤1600 px, about 2,000 tokens each), the
 system prompt and your last 10 exchanges as text. A rough estimate from list prices (not measured) is
@@ -157,7 +159,7 @@ websockets code against a fake Worker and a fake AssemblyAI (`tests/test_end_to_
 
 ## Troubleshooting
 - **Logs:** `%LOCALAPPDATA%\Clicky\clicky.log`
-- **It speaks with the robotic Windows voice:** the Kokoro model isn't downloaded (run `scripts\download_kokoro.py`)
+- **It speaks with the robotic Windows voice:** the Kokoro model isn't downloaded (run `scripts\download_kokoro.py` in a normal terminal)
   or `CLICKY_KOKORO_VOICE` isn't a Kokoro voice name. The log says which.
 - **"Couldn't reach the Clicky Worker":** check `CLICKY_WORKER_URL`, and that `npx wrangler deploy` succeeded.
 - **401 / invalid key errors:** re-run the matching `npx wrangler secret put …` and redeploy.

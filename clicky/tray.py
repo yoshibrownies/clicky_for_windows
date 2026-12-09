@@ -47,6 +47,8 @@ class ClickyTray(QObject):
     always_visible_toggled = Signal(bool)
     effort_selected = Signal(str)
     reminder_source_selected = Signal(str)
+    style_selected = Signal(str)
+    note_forget_requested = Signal(int)
     notepad_toggled = Signal(bool)
     forget_requested = Signal()
     clear_requested = Signal()
@@ -67,6 +69,9 @@ class ClickyTray(QObject):
         selected_backend: str = "api",
         reminder_sources: Mapping[str, str] | None = None,
         selected_reminder_source: str = "goal",
+        answer_styles: Mapping[str, str] | None = None,
+        selected_style: str = "normal",
+        notes_provider: Callable[[], list[str]] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -132,6 +137,23 @@ class ClickyTray(QObject):
                 reminder_group.addAction(source_action)
                 reminders_menu.addAction(source_action)
 
+        if answer_styles:
+            style_menu = self._menu.addMenu("Answer style")
+            style_group = QActionGroup(style_menu)
+            style_group.setExclusive(True)
+            for style_id, style_name in answer_styles.items():
+                style_action = QAction(style_name, style_menu, checkable=True)
+                style_action.setChecked(style_id == selected_style)
+                style_action.triggered.connect(self._make_style_handler(style_id))
+                style_group.addAction(style_action)
+                style_menu.addAction(style_action)
+
+        if notes_provider is not None:
+            self._notes_provider = notes_provider
+            self._notes_menu = self._menu.addMenu("Notes")
+            self._notes_menu.aboutToShow.connect(self._fill_notes_menu)
+            self._fill_notes_menu()
+
         notepad_action = QAction("Show lesson card", self._menu, checkable=True)
         notepad_action.setChecked(notepad_visible)
         notepad_action.toggled.connect(self.notepad_toggled.emit)
@@ -176,6 +198,33 @@ class ClickyTray(QObject):
             model_action.triggered.connect(self._make_model_handler(model_id))
             self._model_group.addAction(model_action)
             self._model_menu.addAction(model_action)
+
+    def _fill_notes_menu(self) -> None:
+        """The notes you asked Clicky to remember, one 'Forget: …' item each (rebuilt every time the menu opens)."""
+        self._notes_menu.clear()
+        notes = self._notes_provider()
+        if not notes:
+            empty_action = QAction("No notes (say: remember …)", self._notes_menu)
+            empty_action.setEnabled(False)
+            self._notes_menu.addAction(empty_action)
+            return
+        for index, note in enumerate(notes):
+            note_action = QAction(f"Forget: {note}", self._notes_menu)
+            note_action.triggered.connect(self._make_note_forget_handler(index))
+            self._notes_menu.addAction(note_action)
+
+    def _make_note_forget_handler(self, index: int) -> Callable[[bool], None]:
+        def handle_forget_triggered(_checked: bool = False) -> None:
+            self.note_forget_requested.emit(index)
+
+        return handle_forget_triggered
+
+    def _make_style_handler(self, style_id: str) -> Callable[[bool], None]:
+        def handle_style_triggered(checked: bool) -> None:
+            if checked:
+                self.style_selected.emit(style_id)
+
+        return handle_style_triggered
 
     def _make_reminder_source_handler(self, source_id: str) -> Callable[[bool], None]:
         def handle_source_triggered(checked: bool) -> None:

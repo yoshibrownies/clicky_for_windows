@@ -385,3 +385,36 @@ def test_tray_reminders_menu_picks_a_source(qt_app):
     next(action for action in menu.actions() if action.text() == "My focus file").trigger()
     next(action for action in menu.actions() if action.text() == "Off").trigger()
     assert chosen == ["focus_file", "off"]
+
+
+def test_tray_style_menu_picks_a_style_and_notes_menu_lists_and_forgets(qt_app):
+    from clicky.personal import STYLES
+    from clicky.tray import ClickyTray
+
+    notes = ["I use Python 3.13", "Sam owns the demo"]
+    tray = ClickyTray(
+        hotkey_text="ctrl+alt",
+        models=AVAILABLE_MODELS,
+        selected_model="gpt-6.1-terra",
+        always_visible=True,
+        answer_styles=STYLES,
+        selected_style="short",
+        notes_provider=lambda: list(notes),
+    )
+    styles, forgotten = [], []
+    tray.style_selected.connect(styles.append)
+    tray.note_forget_requested.connect(forgotten.append)
+    style_menu = next(action.menu() for action in tray._menu.actions() if action.text() == "Answer style")
+    assert [action.text() for action in style_menu.actions()] == list(STYLES.values())
+    assert [action.isChecked() for action in style_menu.actions()] == [False, True, False, False]
+    next(action for action in style_menu.actions() if action.text() == "Formal").trigger()
+    assert styles == ["formal"]
+
+    notes_menu = next(action.menu() for action in tray._menu.actions() if action.text() == "Notes")
+    notes_menu.aboutToShow.emit()  # the list is rebuilt each time the menu opens
+    assert [action.text() for action in notes_menu.actions()] == [f"Forget: {note}" for note in notes]
+    notes_menu.actions()[1].trigger()
+    assert forgotten == [1]
+    notes.clear()
+    notes_menu.aboutToShow.emit()
+    assert [(a.text(), a.isEnabled()) for a in notes_menu.actions()] == [("No notes (say: remember …)", False)]

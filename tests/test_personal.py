@@ -114,3 +114,20 @@ def test_about_text_is_empty_by_default_and_never_overrides_tags(tmp_path):
     assert text.startswith("about the user")
     assert "Yoshi" in text and "Python 3.13" in text and "short" in text
     assert "never" in text and "tag" in text  # style only: the tag rules above still hold
+
+
+def test_apply_command_changes_the_store_and_says_what_happened(tmp_path):
+    from clicky.personal import apply_command
+
+    store = PersonalStore(tmp_path / "p.json")
+    assert apply_command(store, PersonalCommand("call", "Yoshi")) == "okay, i'll call you Yoshi."
+    assert store.name == "Yoshi"
+    assert "short" in apply_command(store, PersonalCommand("style", "short"))
+    assert store.style == "short"
+    assert apply_command(store, PersonalCommand("remember", "I use Python")) == "noted: I use Python"
+    assert apply_command(store, PersonalCommand("remember", "I use Python")) == "i already have that."
+    assert "key or password" in apply_command(store, PersonalCommand("remember", "key sk-ant-api03-" + "a" * 40))
+    assert apply_command(store, PersonalCommand("forget", "python")) == "forgot 1 note."
+    assert apply_command(store, PersonalCommand("forget", "python")) == "i have no note like that."
+    store.add_note("a fact")
+    assert apply_command(store, PersonalCommand("forget_all")) == "forgot all notes." and store.notes == []

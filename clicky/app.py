@@ -30,6 +30,7 @@ from clicky.kokoro_voice import KokoroSpeech, default_model_dir, private_model_d
 from clicky.lesson_card import CARD_WIDTH, DEFAULT_LINGER_SECONDS
 from clicky.motions import expand_motion
 from clicky.overlay import BuddyOverlay
+from clicky.personal import STYLES, PersonalCommand, PersonalStore, about_text, apply_command
 from clicky.playback import SpeechPlayer
 from clicky.reminder_timer import ReminderTimer
 from clicky.reminders import (
@@ -283,6 +284,7 @@ def main() -> int:
     )
     runner.submit(services.prepare_cli(starting_model, settings.effort))
     reminder_store = ReminderStore(Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Clicky" / "reminders.json")
+    personal_store = PersonalStore(Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Clicky" / "personal.json")
     build_info = read_build_info(PROJECT_ROOT)
     version_text = build_info.describe() if build_info else "unknown"
     tray = ClickyTray(
@@ -298,6 +300,9 @@ def main() -> int:
         selected_backend=settings.backend,
         reminder_sources=SOURCES,
         selected_reminder_source=reminder_store.source,
+        answer_styles=STYLES,
+        selected_style=personal_store.style,
+        notes_provider=lambda: list(personal_store.notes),
     )
     annotation_layer = AnnotationLayer()
     cards = CardStack()
@@ -497,6 +502,25 @@ def main() -> int:
         overlay.show_notice("reminders off." if source == "off" else f"reminders: {SOURCES[source].lower()}.")
 
     controller.goal_command.connect(handle_goal_command)
+    controller.about_text = about_text(personal_store)
+
+    def handle_personal_command(command) -> None:
+        notice = apply_command(personal_store, command)
+        controller.about_text = about_text(personal_store)
+        if notice:
+            overlay.show_notice(notice)
+
+    def choose_style(style: str) -> None:
+        handle_personal_command(PersonalCommand("style", style))
+
+    def forget_note(index: int) -> None:
+        personal_store.remove_note(index)
+        controller.about_text = about_text(personal_store)
+        overlay.show_notice("forgot that note.")
+
+    controller.personal_command.connect(handle_personal_command)
+    tray.style_selected.connect(choose_style)
+    tray.note_forget_requested.connect(forget_note)
     tray.reminder_source_selected.connect(choose_reminder_source)
     tray.forget_requested.connect(lambda: overlay.show_notice("okay, fresh start."))
 

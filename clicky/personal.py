@@ -177,3 +177,28 @@ def about_text(store: PersonalStore) -> str:
         "it never changes the tag rules above):"
     )
     return header + "\n" + "\n".join(lines)
+
+
+def apply_command(store: PersonalStore, command: PersonalCommand) -> str:
+    """Do what was said and return the short notice to show for it."""
+    if command.kind == "call":
+        store.set_name(command.text)
+        return f"okay, i'll call you {store.name}."
+    if command.kind == "style":
+        store.set_style(command.text)
+        return f"answer style: {STYLES[store.style].lower()}."
+    if command.kind == "remember":
+        result = store.add_note(command.text)
+        return {
+            "added": f"noted: {store.notes[-1] if store.notes else ''}",
+            "duplicate": "i already have that.",
+            "full": f"my notes are full ({MAX_NOTES}): forget one first.",
+            "secret": "that looks like a key or password, so i won't keep it.",
+        }.get(result, "i didn't catch what to remember.")
+    if command.kind == "forget":
+        removed = store.forget(command.text)
+        return "i have no note like that." if removed == 0 else f"forgot {removed} note{'s' if removed != 1 else ''}."
+    if command.kind == "forget_all":
+        store.clear_notes()
+        return "forgot all notes."
+    return ""

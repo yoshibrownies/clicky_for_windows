@@ -357,3 +357,32 @@ def test_a_link_after_a_clear_does_not_inherit_the_clear_fade(qt_app):
     new = [m for w in layer.visible_windows() for m in w.marks if m.link_id == 2]
     assert new and all(m.fade_at is None for m in new)
     layer.close_all()
+
+
+def test_spotlight_dims_everything_but_a_circle_and_fades_with_the_reply(qt_app):
+    from clicky.annotations import SPOTLIGHT_OPACITY
+
+    layer = AnnotationLayer(linger_seconds=0.2, fade_seconds=0.1)
+    geometry = QGuiApplication.primaryScreen().geometry()
+    centre_x, centre_y = geometry.x() + 300, geometry.y() + 200
+    layer.add_mark(
+        ScreenVisualEvent(
+            kind="spotlight", fraction=0.0, box=(centre_x - 80, centre_y - 80, centre_x + 80, centre_y + 80)
+        )
+    )
+    window = layer.visible_windows()[0]
+    pump(0.5)  # the dim has faded in
+    image = window.grab().toImage()
+    assert image.pixelColor(300, 200).alpha() == 0  # the circle is clear
+    corner = image.pixelColor(5, 5)
+    assert corner.alpha() == pytest.approx(SPOTLIGHT_OPACITY * 255, abs=6)
+    assert (corner.red(), corner.green(), corner.blue()) == (0, 0, 0)
+    layer.clear()
+    pump(0.5)
+    assert layer.visible_windows() == []
+
+
+def test_spotlight_is_a_light_dim_not_a_blackout():
+    from clicky.annotations import SPOTLIGHT_OPACITY
+
+    assert SPOTLIGHT_OPACITY <= 0.3

@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QObject, QPoint, QPointF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen, QScreen
 from PySide6.QtWidgets import QWidget
 
@@ -44,6 +44,8 @@ CIRCLE_WIDTH = 2.8
 UNDERLINE_DRAW_SECONDS = 0.45
 CIRCLE_DRAW_SECONDS = 0.6
 DEFAULT_LINGER_SECONDS = 4.0
+SPOTLIGHT_OPACITY = 0.3  # a light dim, never a blackout: the screen must stay readable
+SPOTLIGHT_FADE_IN_SECONDS = 0.25
 DEFAULT_FADE_SECONDS = 0.6
 CLEAR_FADE_SECONDS = 0.2
 FRAME_INTERVAL_MS = 16
@@ -159,11 +161,27 @@ class _ScreenLayerWindow(QWidget):
         if not self._capture_exclusion_applied:
             self._capture_exclusion_applied = exclude_window_from_capture(int(self.winId()))
 
+    def _paint_spotlight(self, painter: QPainter, mark: _Mark, now: float) -> None:
+        fade_in = min(1.0, max(0.0, now - mark.started_at) / mark.draw_seconds)
+        color = QColor(mark.color)
+        color.setAlphaF(color.alphaF() * mark.opacity(now) * fade_in)
+        (left, top), (right, bottom) = mark.points
+        dim = QPainterPath()
+        dim.addRect(QRectF(self.rect()))
+        dim.addEllipse(QRectF(left, top, right - left, bottom - top))  # odd-even fill leaves the circle clear
+        dim.setFillRule(Qt.FillRule.OddEvenFill)
+        painter.fillPath(dim, color)
+
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt override)
         now = time.monotonic()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for mark in self.marks:  # the dim goes under every stroke
+            if mark.kind == "spotlight":
+                self._paint_spotlight(painter, mark, now)
         for mark in self.marks:
+            if mark.kind == "spotlight":
+                continue
             opacity = mark.opacity(now)
             if opacity <= 0:
                 continue
@@ -219,7 +237,7 @@ class AnnotationLayer(QObject):
 
     def add_mark(self, event) -> None:
         """Draw an underline or circle for a controller.ScreenVisualEvent (global logical box)."""
-        if event.box is None or event.kind not in ("underline", "circle"):
+        if event.box is None or event.kind not in ("underline", "circle", "spotlight"):
             return
         left, top, right, bottom = event.box
         screen = QGuiApplication.screenAt(QPoint(round((left + right) / 2), round((top + bottom) / 2)))
@@ -229,6 +247,9 @@ class AnnotationLayer(QObject):
         window = self._window_for(screen)
         origin = window.screen_geometry.topLeft()
         local_box = (left - origin.x(), top - origin.y(), right - origin.x(), bottom - origin.y())
+        if event.kind == "spotlight":
+            self._add_spotlight(window, local_box)
+            return
         self._mark_count += 1
         if event.kind == "underline":
             mark = _Mark(
@@ -249,6 +270,24 @@ class AnnotationLayer(QObject):
                 kind="circle",
             )
         window.marks.append(mark)
+        self._had_marks = True
+        window.show_if_needed()
+        self._timer.start(FRAME_INTERVAL_MS)
+
+    def _add_spotlight(self, window: _ScreenLayerWindow, local_box: Box) -> None:
+        """One spotlight at a time: a new one replaces the old everywhere."""
+        for other in self._windows.values():
+            other.marks = [mark for mark in other.marks if mark.kind != "spotlight"]
+        window.marks.append(
+            _Mark(
+                [(local_box[0], local_box[1]), (local_box[2], local_box[3])],
+                QColor(0, 0, 0, round(255 * SPOTLIGHT_OPACITY)),
+                0.0,
+                time.monotonic(),
+                SPOTLIGHT_FADE_IN_SECONDS,
+                kind="spotlight",
+            )
+        )
         self._had_marks = True
         window.show_if_needed()
         self._timer.start(FRAME_INTERVAL_MS)

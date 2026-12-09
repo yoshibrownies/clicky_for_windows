@@ -41,7 +41,7 @@ class VisualDirector(QObject):
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
-        self._sinks = {"underline": annotate, "circle": annotate, "point": point}
+        self._sinks = {"underline": annotate, "circle": annotate, "spotlight": annotate, "point": point}
         self._animate = animate or (lambda scene_text: None)
         self._card_text = card_text or (lambda kind, text: None)
         self._card_event = card_event or (lambda event: None)

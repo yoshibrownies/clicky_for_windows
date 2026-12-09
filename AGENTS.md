@@ -78,3 +78,19 @@ Python 3.13 + PySide6 port of farzaa/clicky. Read `docs/design.md` before changi
   Curves name their parameter `s` and surfaces use `x, y` via `compile_formula(variables=...)`; every other formula stays
   `t, x`. Caps: curves count as plots, `MAX_SURFACES` (2) of `SURFACE_GRID` cells, and the prompt states them (tested).
   Design: `docs/superpowers/specs/2026-11-25-3d-scenes-design.md`.
+- Prompt skills and caching: `prompts.py` is a small core plus `SKILL_SECTIONS` (drawings, doing); `skills.py` picks the sections a
+  question needs from the user's own words (never from model or screen text) and they follow the core in the system area, so the
+  prefix stays cacheable (`claude_client.with_prompt_caching`: two breakpoints, usage logged). The subscription CLI's prompt is fixed
+  at start, so `claude_cli_client.build_cli_input` sends everything after the core as a clicky note in the turn. Tests that scan the
+  teaching text use `ALL_PROMPT_TEXT`. Design: `docs/superpowers/plans/2026-12-09-sam-features.md`.
+- Personal: `personal.py` keeps a name, an answer style and at most 20 short notes (`%LOCALAPPDATA%\Clicky\personal.json`), set by voice
+  ("call me …", "be short", "remember …", "forget …", caught in the controller like the goal command, no model) or the tray's
+  Answer style / Notes menus. Secrets are refused (`mask_secrets`), tag characters stripped. `about_text` goes in the system area
+  (`controller.about_text`), tone and content only.
+- Card rows and spotlight: `[ROW:code:a\nb]` and `[ROW:table:a|b;c|d]` (limits `MAX_ROWS` etc. in `visuals.py`, tested against the
+  prompt) draw monospace blocks; `[SPOTLIGHT:x,y,r]` lightly dims the screen (`SPOTLIGHT_OPACITY` 0.3, one per reply) with a clear
+  circle, in the annotation layer. Gate Yoshi set: remove the spotlight if it adds more than 1 s to a reply (measured 2026-12-09: no
+  measurable difference).
+- Pointer snap: `pointer_snap.py` moves a point to the centre of the small (under 200x80 px) control under it using Windows UI
+  Automation (optional `comtypes`, lazy import; bounding rectangle only, never text; own thread, 0.3 s limit, raw point on any failure;
+  `CLICKY_POINTER_SNAP=0` turns it off). Qt logical points are converted with the screen's `device_pixel_ratio`.

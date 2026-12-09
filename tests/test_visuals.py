@@ -419,3 +419,23 @@ def test_row_limits_and_bad_rows():
     assert parse_visual_reply("[ROW:other:x]").events == ()
     assert parse_visual_reply("[ROW:code:]").events == ()
     assert parse_visual_reply("[ROW:table:justone]").events[0].text == "justone"
+
+
+def test_spotlight_tag_becomes_a_box_around_the_point():
+    from clicky.visuals import parse_visual_reply
+
+    reply = parse_visual_reply("look here [SPOTLIGHT:400,300,80] ok")
+    event = reply.events[0]
+    assert (event.kind, event.box, event.screen_number) == ("spotlight", (320, 220, 480, 380), None)
+    assert "SPOTLIGHT" not in reply.spoken_text
+    on_second = parse_visual_reply("here [SPOTLIGHT:400,300,80:screen2]").events[0]
+    assert on_second.screen_number == 2
+
+
+def test_spotlight_rejects_bad_numbers_and_allows_one_per_reply():
+    from clicky.visuals import MAX_SPOTLIGHTS, parse_visual_reply
+
+    for bad in ("0,0,0", "100,100,5", "100,100,-30", "100,100", "a,b,c", "100,100,80,60"):
+        assert parse_visual_reply(f"x [SPOTLIGHT:{bad}] y").events == (), bad
+    two = parse_visual_reply("a [SPOTLIGHT:400,300,80] b [SPOTLIGHT:800,300,80] c")
+    assert len(two.events) == MAX_SPOTLIGHTS == 1

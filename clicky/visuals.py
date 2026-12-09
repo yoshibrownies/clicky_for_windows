@@ -37,6 +37,10 @@ CARD_TEXT_TAGS = {
 MAX_NOTE_LENGTH = 80
 # Code and table rows on the lesson card ([ROW:code:…], [ROW:table:…]): shown in a monospace block.
 MAX_ROWS = 3
+# A light dim over the screen with a clear circle ([SPOTLIGHT:x,y,r], screenshot pixels): one per reply.
+MAX_SPOTLIGHTS = 1
+MIN_SPOTLIGHT_RADIUS = 20
+MAX_SPOTLIGHT_RADIUS = 600
 MAX_ROW_LINES = 6
 MAX_ROW_LINE_CHARS = 60
 MAX_ROW_COLUMNS = 4
@@ -65,6 +69,7 @@ KNOWN_TAG_NAMES = frozenset(
         "LINK",
         "RING",
         "ROW",
+        "SPOTLIGHT",
         *CARD_TEXT_TAGS,
         *MOTION_TAG_NAMES,
         *TASK_TAG_NAMES,
@@ -254,6 +259,26 @@ def _parse_step_tag(body: str, fraction: float) -> VisualEvent | None:
     return VisualEvent(kind="step", fraction=fraction, text=joined)
 
 
+def _parse_spotlight_tag(body: str, fraction: float) -> VisualEvent | None:
+    """[SPOTLIGHT:x,y,r] or [SPOTLIGHT:x,y,r:screen2]: a box around the lit circle, in screenshot pixels."""
+    coordinates_text, screen_number, valid = _split_screen_suffix(body)
+    parts = coordinates_text.split(",")
+    if not valid or len(parts) != 3:
+        return None
+    numbers = _parse_integers(parts, 3)
+    if numbers is None:
+        return None
+    x, y, radius = numbers
+    if min(x, y) < 0 or not MIN_SPOTLIGHT_RADIUS <= radius <= MAX_SPOTLIGHT_RADIUS:
+        return None
+    return VisualEvent(
+        kind="spotlight",
+        fraction=fraction,
+        box=(x - radius, y - radius, x + radius, y + radius),
+        screen_number=screen_number,
+    )
+
+
 def _parse_row_tag(body: str, fraction: float) -> VisualEvent | None:
     """[ROW:code:line\\nline] (the two characters backslash-n end a line) or [ROW:table:a|b;c|d] (; ends a row)."""
     kind, _, content = body.partition(":")
@@ -333,6 +358,8 @@ def _parse_tag(name: str, body: str, fraction: float) -> VisualEvent | None:
         return VisualEvent(kind="ring", fraction=fraction, text=text)
     if name == "ROW":
         return _parse_row_tag(body, fraction)
+    if name == "SPOTLIGHT":
+        return _parse_spotlight_tag(body, fraction)
     if name in CARD_TEXT_TAGS:
         maximum_length = CARD_TEXT_TAGS[name][1]
         label = ""
@@ -440,6 +467,7 @@ def parse_visual_reply(response_text: str) -> VisualReply:
         "motion": MAX_MOTIONS,
         "code": MAX_ROWS,
         "table": MAX_ROWS,
+        "spotlight": MAX_SPOTLIGHTS,
         **{name.lower(): limit for name, (limit, _) in CARD_TEXT_TAGS.items()},
     }
     counts = {
@@ -453,6 +481,7 @@ def parse_visual_reply(response_text: str) -> VisualReply:
         "link": 0,
         "motion": 0,
         "rows": 0,
+        "spotlight": 0,
         **{name.lower(): 0 for name in CARD_TEXT_TAGS},
     }
     events: list[VisualEvent] = []

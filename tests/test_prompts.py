@@ -482,3 +482,12 @@ def test_prompt_states_the_row_limits_and_tag():
         f"{MAX_ROW_COLUMNS} columns",
     ):
         assert phrase in COMPANION_SYSTEM_PROMPT.lower(), phrase
+
+
+def test_prompt_teaches_the_spotlight_and_its_limit():
+    from clicky.visuals import MAX_SPOTLIGHT_RADIUS, MAX_SPOTLIGHTS, MIN_SPOTLIGHT_RADIUS
+
+    lowered = COMPANION_SYSTEM_PROMPT.lower()
+    assert "[spotlight:x,y,r]" in lowered
+    assert f"{MIN_SPOTLIGHT_RADIUS} to {MAX_SPOTLIGHT_RADIUS}" in lowered
+    assert MAX_SPOTLIGHTS == 1 and "once per reply at most" in lowered

@@ -47,9 +47,6 @@ BUBBLE_MAX_TEXT_WIDTH = 300.0
 
 BUDDY_BLUE = QColor(59, 130, 246)
 BUDDY_BLUE_LIGHT = QColor(147, 197, 253)
-BUBBLE_BACKGROUND = QColor(17, 24, 39, 236)
-TRANSCRIPT_BACKGROUND = QColor(55, 65, 81, 210)
-NOTICE_BORDER = QColor(251, 191, 36)
 TEXT_COLOR = QColor(249, 250, 251)
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
@@ -118,7 +115,7 @@ class BuddyOverlay(QWidget):
         self.setWindowTitle("Clicky buddy")
         self.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
 
-        self._bubble_font = ui_font(13)
+        self._bubble_font = ui_font(13, QFont.Weight.Bold)
         self._label_font = ui_font(11, QFont.Weight.DemiBold)
         self._capture_exclusion_applied = False
 
@@ -471,10 +468,9 @@ class BuddyOverlay(QWidget):
 
         path = QPainterPath()
         path.addRoundedRect(bubble_rect, 13, 13)
-        background = TRANSCRIPT_BACKGROUND if bubble.kind == "transcript" else BUBBLE_BACKGROUND
-        border = QPen(NOTICE_BORDER, 1.4) if bubble.kind == "notice" else QPen(QColor(255, 255, 255, 30), 1.0)
-        painter.setPen(border)
-        painter.setBrush(background)
+        # Every bubble: solid buddy blue, bold white text, no border (Yoshi, 2026-12-09).
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(BUDDY_BLUE)
         painter.drawPath(path)
 
         font = QFont(self._bubble_font)

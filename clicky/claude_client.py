@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 
 import httpx
+
+logger = logging.getLogger(__name__)
+
+CACHE_CONTROL = {"type": "ephemeral"}
 
 # Room for longer explanations, card tags and a scene (on reasoning models this also covers thinking).
 DEFAULT_MAX_TOKENS = 8192
@@ -111,8 +116,11 @@ def build_chat_request_body(
     screenshots: Sequence[tuple[bytes, str]],
     user_transcript: str,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    skills_text: str = "",
 ) -> dict:
-    """Messages API body: prior text turns, then this turn's labelled screenshots and the transcript."""
+    """Messages API body: prior text turns, then this turn's labelled screenshots and the transcript. `skills_text`
+    (skills.py) is the extra prompt sections this question needs; it follows the system prompt so that part stays a
+    cacheable prefix."""
     current_turn_content: list[dict] = []
     for jpeg_bytes, screen_label in screenshots:
         current_turn_content.append(
@@ -132,12 +140,33 @@ def build_chat_request_body(
         "model": model,
         "max_tokens": max_tokens,
         "stream": True,
-        "system": system_prompt,
+        "system": f"{system_prompt}\n\n{skills_text}" if skills_text else system_prompt,
         # Voice chat: low effort keeps time-to-first-word short. Thinking is left at the model default
         # (Opus 5.5 cannot disable it; effort is the control).
         "output_config": {"effort": effort},
         "messages": [*history_messages, {"role": "user", "content": current_turn_content}],
     }
+
+
+def with_prompt_caching(body: dict) -> dict:
+    """A copy of a Messages API body with two cache breakpoints: the system prompt, and the last message before this
+    turn's own (the history, which only ever grows by appending). This turn's screenshots change every time, so they
+    come after both and are never cached. The original body is left alone. Used on the Claude route through the
+    Worker only: the OpenAI route caches by itself and the subscription CLI caches its own prompt."""
+    cached = dict(body)
+    system = cached.get("system")
+    if isinstance(system, str) and system:
+        cached["system"] = [{"type": "text", "text": system, "cache_control": CACHE_CONTROL}]
+    messages = list(cached.get("messages") or [])
+    if len(messages) >= 2:
+        previous = messages[-2]
+        content = previous.get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else [dict(b) for b in content or []]
+        if blocks and blocks[-1].get("type") == "text" and blocks[-1].get("text"):
+            blocks[-1] = {**blocks[-1], "cache_control": CACHE_CONTROL}
+            messages[-2] = {**previous, "content": blocks}
+            cached["messages"] = messages
+    return cached
 
 
 def _error_message_from_body(body_text: str) -> str:
@@ -180,6 +209,14 @@ async def stream_chat(client: httpx.AsyncClient, chat_url: str, body: dict) -> A
                         delta = payload.get("delta") or {}
                         if delta.get("type") == "text_delta" and delta.get("text"):
                             yield TextDelta(delta["text"])
+                    elif event_type == "message_start":
+                        usage = (payload.get("message") or {}).get("usage") or {}
+                        logger.info(
+                            "Claude usage: input %s, cache read %s, cache written %s",
+                            usage.get("input_tokens"),
+                            usage.get("cache_read_input_tokens"),
+                            usage.get("cache_creation_input_tokens"),
+                        )
                     elif event_type == "message_delta":
                         stop_reason = (payload.get("delta") or {}).get("stop_reason") or stop_reason
                     elif event_type == "error":

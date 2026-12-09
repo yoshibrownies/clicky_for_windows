@@ -182,3 +182,20 @@ def test_aclose_kills_spare(tmp_path):
 
     asyncio.run(scenario())
     assert starter.processes[0].killed
+
+
+def test_claude_requests_through_the_worker_are_sent_with_cache_markers(tmp_path, monkeypatch):
+    seen = {}
+
+    async def fake_stream_chat(client, chat_url, body):
+        seen["body"] = body
+        yield StreamFinished("end_turn")
+
+    monkeypatch.setattr("clicky.services.stream_chat", fake_stream_chat)
+    services = _services(tmp_path, Starter(), backend="api")
+
+    async def run():
+        return [event async for event in services.stream_reply(_body())]
+
+    asyncio.run(run())
+    assert seen["body"]["system"][0]["cache_control"] == {"type": "ephemeral"}

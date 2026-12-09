@@ -41,7 +41,7 @@ def test_every_icon_sits_on_its_anchor_and_fills_its_size(name):
 
 
 def test_the_prompt_describes_icon_size_as_the_longer_side():
-    from clicky.prompts import COMPANION_SYSTEM_PROMPT
+    from clicky.prompts import ALL_PROMPT_TEXT as COMPANION_SYSTEM_PROMPT
 
     lowered = COMPANION_SYSTEM_PROMPT.lower()
     assert "longer side" in lowered and "exactly at x, y" in lowered

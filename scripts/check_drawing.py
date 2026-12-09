@@ -30,6 +30,7 @@ from clicky.openai_client import build_openai_chat_request_body
 from clicky.paths import parse_path_data
 from clicky.prompts import COMPANION_SYSTEM_PROMPT
 from clicky.services import WorkerServices
+from clicky.skills import skills_text
 from clicky.visuals import parse_visual_reply
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -60,7 +61,7 @@ async def ask(services: WorkerServices, model: str, effort: str, question: str) 
     build = build_openai_chat_request_body if is_openai_model(model) else build_chat_request_body
     body = build(
         model=model, effort=effort, system_prompt=COMPANION_SYSTEM_PROMPT,
-        history_messages=[], screenshots=[], user_transcript=question,
+        history_messages=[], screenshots=[], user_transcript=question, skills_text=skills_text(question, None),
     )  # fmt: skip
     result = Result(question)
     started = time.monotonic()

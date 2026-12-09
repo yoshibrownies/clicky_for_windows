@@ -34,6 +34,7 @@ from clicky.pointing import parse_point_tag
 from clicky.prompts import COMPANION_SYSTEM_PROMPT, CUT_OFF_MARKER, REFUSAL_SPOKEN_REPLY
 from clicky.reminders import parse_goal_command
 from clicky.screens import ScreenCapture, map_image_point_to_screen
+from clicky.skills import skills_text
 from clicky.tasks import TaskState, apply_task_update, parse_task_reply, step_back, task_context_text
 from clicky.visuals import extract_scene_blocks, first_block_start, heard_part, parse_visual_reply, visible_text
 
@@ -737,6 +738,7 @@ class CompanionController(QObject):
             history_messages=self.history.as_messages(),
             screenshots=[(capture.jpeg_bytes, capture.label) for capture in screen_captures],
             user_transcript=transcript if not context else f"{transcript}\n\n{context}",
+            skills_text=skills_text(transcript, context),
         )
         history_transcript = remembered_transcript or transcript
         streaming = _StreamingReply()

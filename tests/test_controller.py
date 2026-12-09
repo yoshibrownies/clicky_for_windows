@@ -512,7 +512,7 @@ def test_typed_question_runs_the_answer_without_listening(qt_app, runner):
     assert services.transcription_starts == 0
     assert microphones == []
     body = services.request_bodies[0]
-    assert body["messages"][-1]["content"][-1]["text"] == "Explain terminal speed"
+    assert body["messages"][-1]["content"][-1]["text"].startswith("Explain terminal speed")
     assert len([block for block in body["messages"][-1]["content"] if block["type"] == "image"]) == 2
     assert "Explain terminal speed" in recorded["transcripts"]
     assert player.played == [b"mp3"]
@@ -528,7 +528,7 @@ def test_typed_question_interrupts_a_reply_in_progress(qt_app, runner):
     controller.ask_typed("Try a calculation")
     assert player.stop_calls == stops + 1
     wait_until(lambda: len(services.request_bodies) == 2 and controller.state is CompanionState.RESPONDING)
-    assert services.request_bodies[1]["messages"][-1]["content"][-1]["text"] == "Try a calculation"
+    assert services.request_bodies[1]["messages"][-1]["content"][-1]["text"].startswith("Try a calculation")
 
 
 def test_blank_typed_question_is_ignored(qt_app, runner):
@@ -1777,17 +1777,19 @@ def test_task_context_goes_in_the_user_message_not_history(qt_app, runner):
     controller.ask_typed("done")
     wait_until(lambda: controller.state is CompanionState.RESPONDING)
     assert user_text(services).startswith("done\n\n(clicky's note, not said by the user) task in progress: set up git")
-    assert services.request_bodies[0]["system"] == COMPANION_SYSTEM_PROMPT
+    assert services.request_bodies[0]["system"].startswith(COMPANION_SYSTEM_PROMPT)
     controller.handle_playback_finished()
     assert controller.history.as_messages()[0]["content"] == "done"
 
 
-def test_without_a_task_the_user_message_is_just_the_question(qt_app, runner):
+def test_without_a_task_the_user_message_has_no_task_note(qt_app, runner):
     services = FakeServices(reply_chunks=("ok.",))
     controller, *_ = make_controller(runner, services)
     controller.ask_typed("hello")
     wait_until(lambda: controller.state is CompanionState.RESPONDING)
-    assert user_text(services) == "hello"
+    text = user_text(services)
+    assert text.startswith("hello")
+    assert "task in progress" not in text  # (an unclear question still gets the drawing skill, see skills.py)
 
 
 def test_openai_requests_carry_the_task_context_too(qt_app, runner):
@@ -1990,7 +1992,7 @@ def test_read_and_ask_sends_the_report_and_remembers_a_summary(qt_app, runner, t
     text = user_text(services)
     assert text.startswith(f"(you asked to read {path})") and "JSON error at line 1" in text
     body = services.request_bodies[0]
-    assert body["system"] == COMPANION_SYSTEM_PROMPT
+    assert body["system"].startswith(COMPANION_SYSTEM_PROMPT)
     assert len([block for block in body["messages"][-1]["content"] if block["type"] == "image"]) == 2
     controller.handle_playback_finished()
     remembered = controller.history.as_messages()[0]["content"]
@@ -2007,7 +2009,7 @@ def test_read_and_ask_puts_the_task_note_after_the_report(qt_app, runner, tmp_pa
     wait_until(lambda: controller.state is CompanionState.RESPONDING)
     text = user_text(services)
     assert text.index("hello there") < text.index("(clicky's note, not said by the user)")
-    assert text.endswith(task_context_text(controller.task))
+    assert task_context_text(controller.task) in text
 
 
 def test_read_and_ask_failure_goes_idle_with_a_notice(qt_app, runner, monkeypatch):
@@ -2064,3 +2066,46 @@ def test_ordinary_speech_still_goes_to_the_model(qt_app, runner):
     wait_until(lambda: controller.state is CompanionState.RESPONDING)
     assert goals == []
     assert len(services.request_bodies) == 1
+
+
+def _last_text(body):
+    return body["messages"][-1]["content"][-1]["text"]
+
+
+def test_an_explanation_question_carries_the_drawing_skill_but_history_stays_clean(qt_app, runner):
+    services = FakeServices(transcript="Explain how bubble sort works.")
+    controller, player, microphones, recorded = make_controller(runner, services)
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+    controller.handle_playback_finished()
+
+    body = services.request_bodies[0]
+    assert body["system"].startswith(COMPANION_SYSTEM_PROMPT)  # fixed prefix first, so the API can cache it
+    assert "[ANIMATE:name]" in body["system"]
+    assert _last_text(body) == "Explain how bubble sort works."
+    assert "[ANIMATE:name]" not in str(controller.history.as_messages())  # never stored
+
+
+def test_a_quick_question_carries_no_skills(qt_app, runner):
+    services = FakeServices(transcript="where's the save button")
+    controller, player, microphones, recorded = make_controller(runner, services)
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+
+    assert _last_text(services.request_bodies[0]) == "where's the save button"
+
+
+def test_a_job_question_carries_the_doing_skill(qt_app, runner):
+    services = FakeServices(transcript="Help me set up git for a new project.")
+    controller, player, microphones, recorded = make_controller(runner, services)
+
+    controller.handle_push_to_talk_pressed()
+    controller.handle_push_to_talk_released()
+    wait_until(lambda: controller.state is CompanionState.RESPONDING)
+
+    system = services.request_bodies[0]["system"]
+    assert "[TASK:short goal]" in system and "<copy label=" in system

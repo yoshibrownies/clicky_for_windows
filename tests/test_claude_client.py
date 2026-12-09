@@ -222,3 +222,59 @@ async def test_stream_chat_wraps_network_errors():
     async with make_client(handler) as client:
         with pytest.raises(ClaudeStreamError, match="reach"):
             await collect(client, {})
+
+
+# ---------- prompt caching (Claude route through the Worker) ----------
+
+
+def _caching_body(history=()):
+    from clicky.claude_client import build_chat_request_body
+
+    return build_chat_request_body(
+        model="claude-sonnet-5-5",
+        effort="low",
+        system_prompt="be clicky",
+        history_messages=list(history),
+        screenshots=[(b"jpeg", "screen 1")],
+        user_transcript="what is this",
+    )
+
+
+def test_caching_marks_the_system_prompt():
+    from clicky.claude_client import with_prompt_caching
+
+    cached = with_prompt_caching(_caching_body())
+    assert cached["system"] == [{"type": "text", "text": "be clicky", "cache_control": {"type": "ephemeral"}}]
+    assert cached["messages"] == _caching_body()["messages"]  # no history: nothing else changes
+
+
+def test_caching_marks_the_last_history_message_not_this_turns_screenshots():
+    from clicky.claude_client import with_prompt_caching
+
+    history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello there"}]
+    cached = with_prompt_caching(_caching_body(history))
+    assert cached["messages"][0] == {"role": "user", "content": "hi"}
+    assert cached["messages"][1] == {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "hello there", "cache_control": {"type": "ephemeral"}}],
+    }
+    assert "cache_control" not in str(cached["messages"][2])  # this turn's screenshots change every time
+
+
+def test_caching_leaves_the_original_body_alone_and_uses_at_most_two_breakpoints():
+    from clicky.claude_client import with_prompt_caching
+
+    body = _caching_body([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}])
+    before = str(body)
+    cached = with_prompt_caching(body)
+    assert str(body) == before
+    assert str(cached).count("cache_control") == 2
+
+
+def test_caching_skips_an_empty_history_message():
+    from clicky.claude_client import with_prompt_caching
+
+    cached = with_prompt_caching(
+        _caching_body([{"role": "user", "content": "hi"}, {"role": "assistant", "content": ""}])
+    )
+    assert str(cached).count("cache_control") == 1  # only the system prompt: an empty text block can't be cached

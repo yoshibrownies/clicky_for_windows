@@ -1,6 +1,7 @@
 import re
 
-from clicky.prompts import COMPANION_SYSTEM_PROMPT
+from clicky.prompts import ALL_PROMPT_TEXT as COMPANION_SYSTEM_PROMPT
+from clicky.prompts import DOING_SKILL
 
 
 def test_prompt_teaches_every_visual_tag_with_examples():
@@ -76,7 +77,7 @@ def test_prompt_examples_with_a_card_have_followups_at_the_end():
 
 
 def test_prompt_teaches_live_highlights_and_that_the_card_is_invisible():
-    from clicky.prompts import COMPANION_SYSTEM_PROMPT
+    from clicky.prompts import ALL_PROMPT_TEXT as COMPANION_SYSTEM_PROMPT
     from clicky.visuals import extract_scene_blocks, parse_visual_reply
 
     assert "[HIGHLIGHT:label]" in COMPANION_SYSTEM_PROMPT
@@ -91,7 +92,8 @@ def test_prompt_teaches_live_highlights_and_that_the_card_is_invisible():
 
 
 def test_prompt_explains_the_cut_off_marker():
-    from clicky.prompts import COMPANION_SYSTEM_PROMPT, CUT_OFF_MARKER
+    from clicky.prompts import ALL_PROMPT_TEXT as COMPANION_SYSTEM_PROMPT
+    from clicky.prompts import CUT_OFF_MARKER
 
     assert CUT_OFF_MARKER in COMPANION_SYSTEM_PROMPT
 
@@ -450,8 +452,7 @@ def test_card_followup_and_step_rules_state_the_guided_task_exception():
 
 
 def test_task_section_covers_back_shell_panel_and_paths():
-    lowered = COMPANION_SYSTEM_PROMPT.lower()
-    section = lowered[lowered.index("helping the user do things:") : lowered.index("animations (they play")]
+    section = DOING_SKILL.lower()
     for phrase in (
         "give it again with its [check]",  # step_back clears the check, so the model must resend it
         "windows powershell if you can't tell",

@@ -18,7 +18,7 @@ from clicky.claude_cli_client import (
     start_cli_process,
     stream_cli_chat,
 )
-from clicky.claude_client import ChatStreamError, ChatStreamEvent, stream_chat
+from clicky.claude_client import ChatStreamError, ChatStreamEvent, stream_chat, with_prompt_caching
 from clicky.config import Settings, is_openai_model
 from clicky.kokoro_voice import KokoroSpeech
 from clicky.openai_client import stream_openai_chat
@@ -190,7 +190,7 @@ class WorkerServices:
             return self._stream_subscription_reply(request_body)
         if is_openai_model(str(request_body.get("model", ""))):
             return stream_openai_chat(self._http_client(), self._settings.chat_openai_url, request_body)
-        return stream_chat(self._http_client(), self._settings.chat_url, request_body)
+        return stream_chat(self._http_client(), self._settings.chat_url, with_prompt_caching(request_body))
 
     def _uses_kokoro(self) -> bool:
         return self._settings.voice_engine == "kokoro"

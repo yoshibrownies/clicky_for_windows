@@ -39,8 +39,10 @@ def build_openai_chat_request_body(
     screenshots: Sequence[tuple[bytes, str]],
     user_transcript: str,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    skills_text: str = "",
 ) -> dict:
-    """Chat Completions body. History is plain text turns, so it can be passed through unchanged."""
+    """Chat Completions body. History is plain text turns, so it can be passed through unchanged. `skills_text` (see
+    skills.py) follows the developer prompt, keeping that part a prefix the API caches by itself."""
     current_turn_content: list[dict] = []
     for jpeg_bytes, screen_label in screenshots:
         image_data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
@@ -57,7 +59,7 @@ def build_openai_chat_request_body(
         # unless reasoning is off.
         "reasoning_effort": effort,
         "messages": [
-            {"role": "developer", "content": system_prompt},
+            {"role": "developer", "content": f"{system_prompt}\n\n{skills_text}" if skills_text else system_prompt},
             *history_messages,
             {"role": "user", "content": current_turn_content},
         ],

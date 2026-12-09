@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 from clicky.claude_client import ChatStreamError, ChatStreamEvent, StreamFinished, TextDelta
+from clicky.prompts import COMPANION_SYSTEM_PROMPT
+from clicky.skills import skills_note
 
 SYSTEM_PROMPT_FILE_NAME = "clicky_system_prompt.txt"
 # stream-json lines carry whole messages (screenshots echoed back included), far past asyncio's 64 KB line default.
@@ -108,6 +110,13 @@ def _history_text(history_messages: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _skills_beyond_the_fixed_prompt(system: object) -> str:
+    """What a request body's system text adds after the fixed prompt the CLI was started with ('' for nothing)."""
+    if isinstance(system, str) and system.startswith(COMPANION_SYSTEM_PROMPT):
+        return system[len(COMPANION_SYSTEM_PROMPT) :].strip()
+    return ""
+
+
 def build_cli_input(request_body: dict) -> bytes:
     """One stream-json user message: earlier turns as labelled text, then this turn's screenshots and question.
 
@@ -117,6 +126,9 @@ def build_cli_input(request_body: dict) -> bytes:
     if history:
         content.append({"type": "text", "text": _history_text(history)})
     content.extend(current_turn["content"])
+    extra = _skills_beyond_the_fixed_prompt(request_body.get("system"))
+    if extra:  # the CLI's prompt was fixed when it started, so this question's extra sections ride along in the turn
+        content.append({"type": "text", "text": skills_note(extra)})
     message = {"type": "user", "message": {"role": "user", "content": content}}
     return (json.dumps(message) + "\n").encode("utf-8")
 

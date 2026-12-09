@@ -39,6 +39,7 @@ from clicky.dns_fallback import install_dns_fallback  # noqa: E402
 from clicky.openai_client import build_openai_chat_request_body  # noqa: E402
 from clicky.prompts import COMPANION_SYSTEM_PROMPT  # noqa: E402
 from clicky.services import WorkerServices  # noqa: E402
+from clicky.skills import skills_text  # noqa: E402
 from clicky.tasks import TaskState, parse_task_reply, task_context_text  # noqa: E402
 from clicky.visuals import COPY_BLOCK_PATTERN, extract_scene_blocks, first_block_start, parse_visual_reply  # noqa: E402
 
@@ -301,6 +302,7 @@ async def ask(
     body = build(
         model=model, effort=effort, system_prompt=COMPANION_SYSTEM_PROMPT,
         history_messages=[], screenshots=screenshots, user_transcript=user_message,
+        skills_text=skills_text(question.transcript, question.context),
     )  # fmt: skip
     result = Result(question, screenshot=bool(screenshots))
     started = time.monotonic()

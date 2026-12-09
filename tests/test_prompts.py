@@ -469,3 +469,16 @@ def test_task_examples_stay_general():
     lowered = COMPANION_SYSTEM_PROMPT.lower()
     for word in ("mcp", "model context protocol", "claude_desktop", "claude desktop"):
         assert word not in lowered, word
+
+
+def test_prompt_states_the_row_limits_and_tag():
+    from clicky.visuals import MAX_ROW_COLUMNS, MAX_ROW_LINES, MAX_ROWS
+
+    for phrase in (
+        "[row:code:",
+        "[row:table:",
+        f"up to {MAX_ROWS} rows",
+        f"{MAX_ROW_LINES} lines",
+        f"{MAX_ROW_COLUMNS} columns",
+    ):
+        assert phrase in COMPANION_SYSTEM_PROMPT.lower(), phrase

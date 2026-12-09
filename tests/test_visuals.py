@@ -391,3 +391,31 @@ def test_motion_with_separators_inside_quotes_still_parses():
     (event,) = parse_visual_reply('joins [MERGE:"a:b"|"c" => "a:bc"] them').events
     assert (event.kind, event.label, event.text) == ("motion", "merge", '"a:b"|"c" => "a:bc"')
     assert expand_motion(event.label, event.text).has_label('"a:b"')
+
+
+def test_row_tags_become_code_and_table_events():
+    from clicky.visuals import parse_visual_reply
+
+    reply = parse_visual_reply(
+        "here. [ROW:code:for x in items:\n    print(x)] and [ROW:table:name|age;Sam|31;Yoshi|19] done."
+    )
+    code, table = reply.events
+    assert (code.kind, code.text) == ("code", "for x in items:\n    print(x)")
+    assert (table.kind, table.text) == ("table", "name|age\nSam|31\nYoshi|19")
+    assert "ROW" not in reply.spoken_text and "print" not in reply.spoken_text
+
+
+def test_row_limits_and_bad_rows():
+    from clicky.visuals import MAX_ROW_COLUMNS, MAX_ROW_LINES, MAX_ROWS, parse_visual_reply
+
+    many = " ".join(f"[ROW:code:line {i}]" for i in range(MAX_ROWS + 2))
+    assert len(parse_visual_reply(many).events) == MAX_ROWS
+    long_code = "\n".join(f"line {i}" for i in range(MAX_ROW_LINES + 4))
+    event = parse_visual_reply(f"[ROW:code:{long_code}]").events[0]
+    assert len(event.text.splitlines()) == MAX_ROW_LINES
+    wide = "|".join(f"c{i}" for i in range(MAX_ROW_COLUMNS + 3))
+    table = parse_visual_reply(f"[ROW:table:{wide};{wide}]").events[0]
+    assert all(len(row.split("|")) == MAX_ROW_COLUMNS for row in table.text.splitlines())
+    assert parse_visual_reply("[ROW:other:x]").events == ()
+    assert parse_visual_reply("[ROW:code:]").events == ()
+    assert parse_visual_reply("[ROW:table:justone]").events[0].text == "justone"

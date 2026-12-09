@@ -35,6 +35,12 @@ CARD_TEXT_TAGS = {
     "HIGHLIGHT": (4, 40),
 }
 MAX_NOTE_LENGTH = 80
+# Code and table rows on the lesson card ([ROW:code:…], [ROW:table:…]): shown in a monospace block.
+MAX_ROWS = 3
+MAX_ROW_LINES = 6
+MAX_ROW_LINE_CHARS = 60
+MAX_ROW_COLUMNS = 4
+MAX_ROW_CELL_CHARS = 16
 # Short drawing tags: one line each, expanded into a scene by motions.expand_motion.
 MOTION_TAG_NAMES = frozenset({"MERGE", "SPLIT", "EXCHANGE", "CHANGE", "COMPARE"})
 MAX_MOTION_BODY = 600
@@ -58,6 +64,7 @@ KNOWN_TAG_NAMES = frozenset(
         "STEP",
         "LINK",
         "RING",
+        "ROW",
         *CARD_TEXT_TAGS,
         *MOTION_TAG_NAMES,
         *TASK_TAG_NAMES,
@@ -170,7 +177,7 @@ WIDE_SUFFIX_PATTERN = re.compile(r"\s*\|\s*wide\s*$", re.IGNORECASE)
 @dataclass(frozen=True)
 class VisualEvent:
     kind: str  # "point" | "underline" | "circle" | "note" | "diagram" | "animate" | "title" | "heading" | "formula" |
-    # "followup" | "highlight" | "step" | "ring" | "link" | "card" | "motion"
+    # "followup" | "highlight" | "step" | "ring" | "link" | "card" | "motion" | "code" | "table"
     fraction: float
     box: tuple[int, int, int, int] | None = None  # underline/circle, screenshot pixels, (left, top, right, bottom)
     point: tuple[int, int] | None = None  # point, screenshot pixels
@@ -247,6 +254,27 @@ def _parse_step_tag(body: str, fraction: float) -> VisualEvent | None:
     return VisualEvent(kind="step", fraction=fraction, text=joined)
 
 
+def _parse_row_tag(body: str, fraction: float) -> VisualEvent | None:
+    """[ROW:code:line\\nline] (the two characters backslash-n end a line) or [ROW:table:a|b;c|d] (; ends a row)."""
+    kind, _, content = body.partition(":")
+    kind = kind.strip().lower()
+    if kind == "code":
+        lines = [line.rstrip() for line in content.replace("\\n", "\n").split("\n")]
+        lines = [_truncate(line, MAX_ROW_LINE_CHARS) for line in lines][:MAX_ROW_LINES]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return VisualEvent(kind="code", fraction=fraction, text="\n".join(lines)) if any(lines) else None
+    if kind == "table":
+        rows = []
+        for raw_row in content.split(";")[:MAX_ROW_LINES]:
+            cells = [_truncate(" ".join(cell.split()), MAX_ROW_CELL_CHARS) for cell in raw_row.split("|")]
+            cells = cells[:MAX_ROW_COLUMNS]
+            if any(cells):
+                rows.append("|".join(cells))
+        return VisualEvent(kind="table", fraction=fraction, text="\n".join(rows)) if rows else None
+    return None
+
+
 def _parse_link_tag(body: str, fraction: float) -> VisualEvent | None:
     rest, screen_number, valid = _split_screen_suffix(body)
     if not valid:
@@ -303,6 +331,8 @@ def _parse_tag(name: str, body: str, fraction: float) -> VisualEvent | None:
         if not text or len(text) > MAX_LINK_ITEM:
             return None
         return VisualEvent(kind="ring", fraction=fraction, text=text)
+    if name == "ROW":
+        return _parse_row_tag(body, fraction)
     if name in CARD_TEXT_TAGS:
         maximum_length = CARD_TEXT_TAGS[name][1]
         label = ""
@@ -408,6 +438,8 @@ def parse_visual_reply(response_text: str) -> VisualReply:
         "ring": MAX_RINGS,
         "link": MAX_LINKS,
         "motion": MAX_MOTIONS,
+        "code": MAX_ROWS,
+        "table": MAX_ROWS,
         **{name.lower(): limit for name, (limit, _) in CARD_TEXT_TAGS.items()},
     }
     counts = {
@@ -420,6 +452,7 @@ def parse_visual_reply(response_text: str) -> VisualReply:
         "ring": 0,
         "link": 0,
         "motion": 0,
+        "rows": 0,
         **{name.lower(): 0 for name in CARD_TEXT_TAGS},
     }
     events: list[VisualEvent] = []
@@ -437,7 +470,9 @@ def parse_visual_reply(response_text: str) -> VisualReply:
             event = _parse_tag(name, body, fraction)
         if event is None:
             continue
-        counter_key = "marks" if event.kind in ("underline", "circle") else event.kind
+        counter_key = {"underline": "marks", "circle": "marks", "code": "rows", "table": "rows"}.get(
+            event.kind, event.kind
+        )
         if counts[counter_key] >= limits[event.kind]:
             continue
         counts[counter_key] += 1

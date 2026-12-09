@@ -321,6 +321,8 @@ def main() -> int:
         {
             "heading": cards.add_heading,
             "formula": cards.add_formula,
+            "code": cards.add_code,
+            "table": cards.add_table,
             "highlight": cards.highlight,
         }[kind](text)
 

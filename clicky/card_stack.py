@@ -181,6 +181,12 @@ class CardStack(QObject):
     def add_formula(self, text: str) -> None:
         self._join_queue(self._current()).add_formula(text)
 
+    def add_code(self, text: str) -> None:
+        self._join_queue(self._current()).add_code(text)
+
+    def add_table(self, text: str) -> None:
+        self._join_queue(self._current()).add_table(text)
+
     def add_step(self, spec: str) -> None:
         self._join_queue(self._current()).add_step(spec)
 

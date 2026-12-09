@@ -189,7 +189,7 @@ class VisualDirector(QObject):
                 self._diagram(event.text)
             elif event.kind in ("title", "card", "step", "ring", "link", "motion"):
                 self._card_event(event)
-            elif event.kind in ("heading", "formula", "highlight"):
+            elif event.kind in ("heading", "formula", "highlight", "code", "table"):
                 self._card_text(event.kind, event.text)
             elif event.kind == "animate" and not event.text and event.label in self._early_scenes:
                 self._animate(self._early_scenes.pop(event.label))

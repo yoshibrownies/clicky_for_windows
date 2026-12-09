@@ -112,10 +112,14 @@ TEXT_STYLES = {
     "heading": (24, QFont.Weight.DemiBold, 34, 0.8),
     "note": (16, QFont.Weight.Normal, 26, 1.0),
     "formula": (19, QFont.Weight.Medium, 32, 0.7),
+    "code": (14, QFont.Weight.Normal, 22, 1.6),
+    "table": (14, QFont.Weight.Normal, 22, 1.6),
     "step": (16, QFont.Weight.Normal, 26, 1.0),
     "subline": (13, QFont.Weight.Normal, 20, 1.0),
 }
 STEP_SKETCH_PREFIX = "path:"
+MONO_BLOCK_INSET = 8  # code and table blocks sit on a tinted rounded rectangle, this far inside
+MONO_BLOCK_FILL = QColor(34, 52, 44, 22)
 
 
 def _generic_step_marker() -> list[list[Point]]:
@@ -265,7 +269,7 @@ class LessonCard(QWidget):
 
     @staticmethod
     def _make_font(kind: str, pixel_size: int, weight: QFont.Weight) -> QFont:
-        return mono_font(pixel_size, weight) if kind == "formula" else ui_font(pixel_size, weight)
+        return mono_font(pixel_size, weight) if kind in ("formula", "code", "table") else ui_font(pixel_size, weight)
 
     # ----- public API (GUI thread) -----
 
@@ -330,6 +334,36 @@ class LessonCard(QWidget):
 
     def add_formula(self, text: str) -> None:
         self._add_text_block("formula", text)
+
+    def add_code(self, text: str) -> None:
+        """A few lines of code in a monospace block (lines kept as written, indentation too, long ones cut)."""
+        self._add_mono_block("code", text.split("\n"))
+
+    def add_table(self, text: str) -> None:
+        """A small table: rows on lines, cells split by '|', padded into columns, a rule under the header row."""
+        rows = [row.split("|") for row in text.split("\n") if row.strip()]
+        columns = max((len(row) for row in rows), default=0)
+        widths = [max((len(row[i]) for row in rows if i < len(row)), default=0) for i in range(columns)]
+        lines = ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows]
+        if len(lines) > 1:
+            lines.insert(1, "  ".join("-" * width for width in widths))
+        self._add_mono_block("table", lines)
+
+    def _add_mono_block(self, kind: str, lines: list[str]) -> None:
+        if not self._accepting or not any(line.strip() for line in lines):
+            return
+        _, _, line_height, speed = TEXT_STYLES[kind]
+        width = self.card_width - 2 * PADDING_X - 2 * MONO_BLOCK_INSET
+        advance = self._metrics[kind].horizontalAdvance
+        cut = []
+        for line in lines:
+            while advance(line) > width and len(line) > 1:
+                line = line[:-2].rstrip() + "…" if not line.endswith("…") else line[:-2] + "…"
+            cut.append(line)
+        text = " ".join(cut)
+        reveal = len(text) / (self._characters_per_second * speed)
+        height = len(cut) * line_height + 2 * MONO_BLOCK_INSET
+        self._append(_Block(kind, text, self._next_start(), reveal, height, cut))
 
     def add_step(self, spec: str) -> None:
         text, sub, sketch = parse_step_spec(spec)
@@ -981,6 +1015,8 @@ class LessonCard(QWidget):
 
     def _text_left(self, block: _Block) -> float:
         indent = {"note": NOTE_INDENT, "step": STEP_NUMBER_DIAMETER + STEP_NUMBER_GAP}.get(block.kind, 0)
+        if block.kind in ("code", "table"):
+            indent = MONO_BLOCK_INSET
         return self._paper_rect().left() + PADDING_X + indent
 
     def _typed_count(self, block: _Block, now: float) -> int:
@@ -1229,11 +1265,22 @@ class LessonCard(QWidget):
             painter.setBrush(GREEN)
             painter.drawEllipse(QPointF(left - 10, top + line_height - 14), 3.2, 3.2)
             painter.restore()
+        mono = block.kind in ("code", "table")
+        if mono:  # lines are drawn MONO_BLOCK_INSET lower than text blocks, on a tinted rounded rectangle
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(MONO_BLOCK_FILL)
+            paper = self._paper_rect()
+            painter.drawRoundedRect(
+                QRectF(paper.left() + PADDING_X, top, paper.width() - 2 * PADDING_X, block.height - 4), 8, 8
+            )
+            painter.restore()
+        shift = MONO_BLOCK_INSET if mono else 0
         for index, line in enumerate(block.lines):
             visible = line[: max(0, remaining)]
             remaining -= len(line) + 1
             if visible:
-                painter.drawText(QPointF(left, top + (index + 1) * line_height - 8), visible)
+                painter.drawText(QPointF(left, top + shift + (index + 1) * line_height - 8), visible)
 
     def _paint_step(self, painter: QPainter, block: _Block, top: float, now: float) -> None:
         left = self._text_left(block)

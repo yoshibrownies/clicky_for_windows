@@ -40,7 +40,10 @@ report = [f"spoken chars: {len(reply.spoken_text)}", "events: " + ", ".join(f"{e
 
 card = LessonCard(characters_per_second=10000, linger_seconds=60.0, fade_seconds=0.1)
 card.show = lambda: None
-adders = {"heading": card.add_heading, "note": card.add_note, "formula": card.add_formula, "step": card.add_step}
+adders = {
+    "heading": card.add_heading, "note": card.add_note, "formula": card.add_formula, "step": card.add_step,
+    "code": card.add_code, "table": card.add_table,
+}
 for event in reply.events:
     if event.kind in adders:
         adders[event.kind](event.text)

@@ -356,6 +356,8 @@ def build_visual_plan(
             "ring",
             "card",
             "motion",
+            "code",
+            "table",
         ):
             screen_events.append(
                 ScreenVisualEvent(kind=event.kind, fraction=event.fraction, text=event.text, label=event.label)

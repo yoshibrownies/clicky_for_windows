@@ -861,3 +861,26 @@ def test_highlight_lands_on_the_scene_that_arrives(qt_app):
         assert card.highlighted_label == "ball" and card._highlight[2] is card._blocks[0]
     finally:
         card.discard()
+
+
+def test_code_and_table_rows_are_monospace_blocks_that_paint():
+    card = make_card()
+    card.add_code("for x in items:\n    print(x)")
+    card.add_table("name|age\nSam|31\nYoshi|19")
+    kinds = [kind for kind, _ in card.content_blocks()]
+    assert kinds == ["code", "table"]
+    code_block, table_block = card._blocks
+    assert code_block.lines == ["for x in items:", "    print(x)"]
+    # columns are padded to one width each so they line up in a monospace font, with a rule under the header
+    assert table_block.lines[0].startswith("name ") and "age" in table_block.lines[0]
+    assert set(table_block.lines[1]) <= {"-", " "}
+    assert [line.index("|") if "|" in line else None for line in table_block.lines[2:]] == [None, None]
+    pump(0.3)
+    assert not card.grab().isNull()
+
+
+def test_a_long_code_line_is_cut_to_fit_the_card():
+    card = make_card()
+    card.add_code("x = " + "a" * 400)
+    line = card._blocks[0].lines[0]
+    assert len(line) < 100 and line.endswith("…")
